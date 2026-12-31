@@ -135,6 +135,9 @@ priv fn pack(config: Config, status: u64) -> Vec<u8> {
     if h3 { out.push_u16_be(0) }
     if config.server {
         pack_field(h3, mut out, ":status", "$status")
+        if status == 200 && config.profile == .Draft02 {
+            pack_field(h3, mut out, "sec-webtransport-http3-draft", "draft02")
+        }
         if status == 200 && !config.protocol.is_empty() {
             pack_field(h3, mut out, "wt-protocol", "\"${config.protocol}\"")
         }
@@ -143,7 +146,8 @@ priv fn pack(config: Config, status: u64) -> Vec<u8> {
         pack_field(h3, mut out, ":scheme", "https")
         pack_field(h3, mut out, ":authority", config.authority)
         pack_field(h3, mut out, ":path", config.path)
-        pack_field(h3, mut out, ":protocol", transport_token(h3))
+        pack_field(h3, mut out, ":protocol", if ordinary_reset(config.profile) { "webtransport" } else { transport_token(h3) })
+        if config.profile == .Draft02 { pack_field(h3, mut out, "sec-webtransport-http3-draft02", "1") }
         if !config.origin.is_empty() { pack_field(h3, mut out, "origin", config.origin) }
         if !config.protocol.is_empty() {
             pack_field(h3, mut out, "wt-available-protocols", "\"${config.protocol}\"")
@@ -211,7 +215,8 @@ priv fn check_fields(fields: Vec<Field>, request: bool) fails { Error } {
             "te" if !request || f.value != "trailers" => fail .Headers,
             _ => {},
         }
-        if pseudo || f.name == "origin" || f.name == "wt-protocol" || f.name == "host" {
+        if pseudo || f.name == "origin" || f.name == "wt-protocol" || f.name == "host" ||
+            f.name == "sec-webtransport-http3-draft02" || f.name == "sec-webtransport-http3-draft" {
             for j in 0..i {
                 if fields[j].name == f.name { fail .Headers }
             }
@@ -231,7 +236,7 @@ priv fn field_value(fields: Vec<Field>, name: str) -> str {
 priv fn validate_request(c: Config, fields: Vec<Field>, mut peer: Limits) -> u64 {
     if (try check_fields(fields, true)).is_err() { return 400 }
     let token = field_value(fields, ":protocol")
-    let accepted = if c.profile == .Proxygen { token == "webtransport" }
+    let accepted = if c.profile == .Proxygen || ordinary_reset(c.profile) { token == "webtransport" }
         else { token == transport_token(c.h3) || (c.h3 && c.profile == .Previous && token == "webtransport") }
     if field_value(fields, ":method") != "CONNECT" || !accepted ||
         field_value(fields, ":scheme") != "https" ||
@@ -257,6 +262,7 @@ priv fn validate_request(c: Config, fields: Vec<Field>, mut peer: Limits) -> u64
         }
     }
     if c.require_origin && !origin { return 403 }
+    if c.profile == .Draft02 && field_value(fields, "sec-webtransport-http3-draft02") != "1" { return 400 }
     if !c.protocol.is_empty() && !offered(offers, c.protocol, false) { return 400 }
     200
 }
@@ -269,6 +275,7 @@ priv fn validate_response(c: Config, fields: Vec<Field>, mut peer: Limits) -> u6
     let status = std.num.parse_u64(text) catch { _ => fail .Headers }
     if status < 100 || status > 599 || status == 101 { fail .Headers }
     if status >= 200 && status < 300 {
+        if c.profile == .Draft02 && field_value(fields, "sec-webtransport-http3-draft") != "draft02" { fail .Headers }
         let protocol = field_value(fields, "wt-protocol")
         if (!c.protocol.is_empty() || !protocol.is_empty()) && !offered(protocol, c.protocol, true) {
             fail .ApplicationProtocol

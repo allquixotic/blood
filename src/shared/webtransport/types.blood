@@ -6,16 +6,24 @@ pub const DRAFT_H3: u64 = 17
 pub const DRAFT_H2: u64 = 16
 pub const WT_ENABLED_H3: u64 = 0x20b8933b
 pub const WT_ENABLED_H2: u64 = 0x2b67
+pub const WT_ENABLED_H3_02: u64 = 0x2b603742
+pub const WT_MAX_SESSIONS_07: u64 = 0xc671706a
 pub const WT_ENABLED_H3_16: u64 = 0x2c7cf000
 pub const WT_ENABLED_H2_PROXYGEN: u64 = 0x2b60
 
+/// Browser permits deployed drafts 02 and 07 in addition to modern H3
+/// settings. Draft02 and Draft07 use ordinary QUIC resets.
 /// Auto prefers H3 draft 17, allowing draft 16 if that is the only match.
 /// H2 clients follow the server setting. An H2 server must explicitly
 /// choose Previous for Proxygen's reversed FIN tags on a dedicated endpoint.
 /// Proxygen is an explicit H3 server mode for the Devious Baton client
 /// which sends the three WT limits without the WT support setting.
 @derive(Copy, Eq, Show)
-pub enum Profile { Auto, Current, Previous, Proxygen }
+pub enum Profile { Auto, Current, Previous, Proxygen, Browser, Draft07, Draft02 }
+
+priv fn ordinary_reset(profile: Profile) -> bool {
+    profile == .Draft07 || profile == .Draft02
+}
 pub const WT_SESSION_GONE: u64 = 0x170d7b68
 pub const WT_BUFFERED_STREAM_REJECTED: u64 = 0x3994bd84
 pub const WT_FLOW_CONTROL_ERROR: u64 = 0x045d4487

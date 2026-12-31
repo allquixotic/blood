@@ -25,7 +25,7 @@ pub fn Binding.over_quic(conn: ulquic.Connection, server: bool, authority: str, 
     profile: webtransport.Profile = .Auto, path: str = "/game", origin: str = "",
     origin_policy: OriginPolicy = .Optional) -> Binding fails { webtransport.Error } {
     let limits = conn.limits()
-    if !conn.ready() || !limits.reset_at || conn.datagram_limit() < 2 ||
+    if !conn.ready() || conn.datagram_limit() < 2 ||
        limits.uni_streams < 3 || limits.bidi_streams < 1 { fail .Requirements }
     let session = webtransport.Session.new(webtransport.Config {
         server, h3: true, authority: authority.clone(), protocol: protocol.clone(),

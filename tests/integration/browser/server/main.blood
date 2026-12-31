@@ -1,0 +1,118 @@
+namespace browserpeer
+
+priv fn echo(fd: std.os.Fd, addr: std.sys.SocketAddr, mut c: ulquic.Connection, authority: str, origin: str)
+    needs { ulquic.Aws, ulquic.TlsAbi, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll }
+    fails { ulquic.Error, std.sys.IoError, webtransport.Error } {
+    let end = ulnet.millis() + 15000
+    ulnet.handshake_udp(mut c, fd, addr, end)?
+    let limits = c.limits()
+    std.sys.Stdio.write_out("TLS ready reset=${limits.reset_at} datagram=${limits.datagram}\n")?
+    let b = if origin == "node-quiche" {
+        // The standalone Node binding sends :authority localhost and no Origin.
+        ulnet.Binding.over_quic(c, true, authority, "", .Draft07, "/echo", "", .Optional)?
+    } else {
+        ulnet.Binding.over_quic(c, true, authority, "", .Browser, "/echo", origin, .Required)?
+    }
+    let uni: Option<u64> = .None
+    let received: u64 = 0
+    let dgrams: u64 = 0
+    let finished: u64 = 0
+    let closed = false
+    loop {
+        b.incoming(mut c) catch {
+            ulquic.Error.Closed if closed => break,
+            _ => ?
+        }
+        let now = ulnet.millis()
+        if now >= end { fail ulquic.Error.Timeout }
+        for event in b.session.take_events() {
+            match event.kind {
+                .Connected => {
+                    let .Some(n) = b.session.negotiated() else { fail webtransport.Error.Protocol }
+                    std.sys.Stdio.write_out("connected draft=${n.draft} reset=${n.reset_stream_at}\n")?
+                },
+                .Stream => {
+                    let id = event.id
+                    if id & 2 != 0 {
+                        if uni.is_none() { uni = .Some(b.session.open_stream(true)?) }
+                        let .Some(response) = uni else { fail webtransport.Error.Protocol }
+                        b.session.send(response, event.data, event.fin)?
+                        if event.fin { uni = .None }
+                    } else {
+                        b.session.send(id, event.data, event.fin)?
+                    }
+                    received += event.data.len()
+                    if event.fin { finished += 1 }
+                },
+                .Datagram => {
+                    b.session.datagram(event.data)?
+                    dgrams += 1
+                },
+                .Rejected => {
+                    std.sys.Stdio.write_out("rejected status=${event.code}\n")?
+                    closed = true
+                },
+                .Closed => {
+                    std.sys.Stdio.write_out("close code=${event.code}\n")?
+                    closed = true
+                },
+                _ => fail webtransport.Error.Protocol,
+            }
+        }
+        b.outgoing(mut c, now)?
+        ulnet.send_udp(mut c, fd, addr, now)?
+        if closed { break }
+        ulnet.recv_udp(mut c, fd, addr, 4)?
+    }
+    std.sys.Stdio.write_out("echo finished=$finished bytes=$received datagrams=$dgrams\n")?
+}
+
+pub fn main() fails { ulquic.Error, std.sys.IoError, webtransport.Error } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, ulquic.Aws, ulquic.TlsAbi } {
+        let a = std.os.args()
+        if a.len() != 4 { fail ulquic.Error.Invalid }
+        let port = std.num.parse_u64(a[0]) catch { _ => fail ulquic.Error.Invalid }
+        if port == 0 || port > 65535 { fail ulquic.Error.Invalid }
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(port.to_u16()))?
+        defer std.sys.Net.close_quiet(move fd)
+        let base = a[1].clone()
+        let id = ulquic.Identity { server: true, chain: "$base/leaf.crt", key_file: "$base/leaf.key" }
+        let key = ulquic.RetryKey.new()?
+        defer key.destroy()
+        let dropped = false
+        std.sys.Stdio.write_out("ready\n")?
+        loop {
+            if !ulnet.readable(fd, 12000)? { fail ulquic.Error.Timeout }
+            let buf = std.bytes.Bytes.new()
+            let info = std.sys.Net.recv_from(fd, mut buf, 65535)?
+            let now = ulnet.millis()
+            if ulquic.version_reply(buf.view_of())? is .Some(v) {
+                let _ = std.sys.Net.send_to(fd, info.addr, v)?
+                continue
+            }
+            if !dropped && a[2] == "loss" {
+                dropped = true
+                std.sys.Stdio.write_out("dropped initial\n")?
+                continue
+            }
+            let retry = a[2] == "retry" || a[2] == "retry-loss"
+            if retry && key.challenge(buf.view_of(), info.addr, now)? is .Some(packet) {
+                if !dropped && a[2] == "retry-loss" {
+                    dropped = true
+                    std.sys.Stdio.write_out("dropped challenge\n")?
+                    continue
+                }
+                let _ = std.sys.Net.send_to(fd, info.addr, packet)?
+                std.sys.Stdio.write_out("retry\n")?
+                continue
+            }
+            let c = if retry { ulquic.Connection.accept_retry(id, buf.view_of(), info.addr, now, key)? }
+                else { ulquic.Connection.accept(id, buf.view_of(), now)? }
+            defer c.destroy()
+            let authority = if a[3] == "node-quiche" || a[3] == "node-required" { "localhost" } else { "127.0.0.1:$port" }
+            let origin = if a[3] == "node-required" { "https://example.invalid" } else { a[3].clone() }
+            echo(fd, info.addr, mut c, authority, origin)?
+            break
+        }
+    }
+}

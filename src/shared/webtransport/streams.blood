@@ -235,7 +235,7 @@ pub fn Session.reset(mut s: Session, id: u64, code: u32, keep_bytes: u64) fails 
     let index = known_stream(s, id)?
     let st = s.streams[index]
     if st.tx_done { fail .StreamState }
-    if keep_bytes > st.tx { fail .Argument }
+    if keep_bytes > st.tx || (ordinary_reset(s.config.profile) && keep_bytes != 0) { fail .Argument }
     if s.config.h3 {
         queue(mut s, Wire { kind: .ResetAt, id, code: h3_error(code), reliable_size: st.tx_header + keep_bytes })?
     } else {

@@ -18,7 +18,7 @@ tools/setup.sh
 tools/verify.sh
 ```
 
-The full matrix also needs the prerequisites in the [MsQuic](docs/msquic.md) and [Proxygen](docs/proxygen.md) guides. The Proxygen test binaries use Apple Clang in an isolated build. Use `PROXYGEN_HQ=hq-source tools/verify.sh` to build HQ locally instead of using the release commit’s CI artifact. The longer `tools/verify.sh --strict` additionally runs the default MsQuic opening-loss case and unchanged Proxygen coroutine diagnostics. These have [known failures](docs/results.md) and give a nonzero exit on this setup.
+The full matrix also needs the prerequisites in the [browser](docs/browser.md), [Google QUICHE](docs/quiche.md), [MsQuic](docs/msquic.md) and [Proxygen](docs/proxygen.md) guides. The Proxygen test binaries use Apple Clang in an isolated build. Use `PROXYGEN_HQ=hq-source tools/verify.sh` to build HQ locally instead of using the release commit’s CI artifact. The longer `tools/verify.sh --strict` additionally runs the two default MsQuic opening-loss cases and unchanged Proxygen sample diagnostics. These have [known failures](docs/results.md) and give a nonzero exit on this setup.
 
 For a shorter run without the Swift and C++ test peers, run these after setup.
 
@@ -37,6 +37,8 @@ Run the last three commands sequentially. They share the Go module cache and tes
 
 - [Session API and profiles](docs/session.md)
 - [webtransport-go scenarios and attribution](docs/go-tests.md)
+- [Headless browsers](docs/browser.md) and [Google QUICHE](docs/quiche.md)
+- [Server Retry](docs/retry.md)
 - [MsQuic QUIC cases](docs/msquic.md)
 - [Proxygen profiles and fixtures](docs/proxygen.md)
 - [Results and interoperability limits](docs/results.md)

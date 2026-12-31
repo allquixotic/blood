@@ -12,11 +12,16 @@ priv fn start_h3(mut s: Session) fails { Error } {
     h3_setting(mut settings, 6, MAX_HEADERS)?
     if s.config.server { h3_setting(mut settings, 8, 1)? }
     h3_setting(mut settings, 0x33, 1)?
-    if s.config.profile == .Auto || s.config.profile == .Current { h3_setting(mut settings, WT_ENABLED_H3, 1)? }
-    if s.config.profile != .Current { h3_setting(mut settings, WT_ENABLED_H3_16, 1)? }
-    h3_setting(mut settings, 0x2b61, s.local.data)?
-    h3_setting(mut settings, 0x2b64, s.local.uni)?
-    h3_setting(mut settings, 0x2b65, s.local.bidi)?
+    let profile = s.config.profile
+    if profile == .Browser || profile == .Draft07 { h3_setting(mut settings, WT_MAX_SESSIONS_07, 1)? }
+    if profile == .Browser || profile == .Draft02 { h3_setting(mut settings, WT_ENABLED_H3_02, 1)? }
+    if !ordinary_reset(profile) && s.config.reset_stream_at {
+        if profile == .Auto || profile == .Current || profile == .Browser { h3_setting(mut settings, WT_ENABLED_H3, 1)? }
+        if profile != .Current { h3_setting(mut settings, WT_ENABLED_H3_16, 1)? }
+        h3_setting(mut settings, 0x2b61, s.local.data)?
+        h3_setting(mut settings, 0x2b64, s.local.uni)?
+        h3_setting(mut settings, 0x2b65, s.local.bidi)?
+    }
     let body = envelope(4, settings.view_of())?
     let frame: Vec<u8> = [0]
     frame.push_bytes(body.view_of())
@@ -29,6 +34,8 @@ priv fn h3_settings(mut s: Session, body: [u8]) fails { Error } {
     let pos: u64 = 0
     let seen: Vec<u64> = []
     let datagrams = false
+    let draft02 = false
+    let legacy = false
     let current = false
     let previous = false
     let extended = false
@@ -37,29 +44,40 @@ priv fn h3_settings(mut s: Session, body: [u8]) fails { Error } {
         let n = read_int(body, mut pos)?
         if is_reserved_h2_setting(key) || seen.contains(key) || seen.len() >= 96 { fail .Settings }
         seen.push(key)
-        if key == WT_ENABLED_H3 || key == WT_ENABLED_H3_16 || key == 8 || key == 0x33 {
+        if key == WT_MAX_SESSIONS_07 { legacy = n > 0 }
+        else if key == WT_ENABLED_H3_02 || key == WT_ENABLED_H3 || key == WT_ENABLED_H3_16 || key == 8 || key == 0x33 {
             if n > 1 { fail .Settings }
             if key == 8 { extended = n == 1 }
             else if key == 0x33 { datagrams = n == 1 }
+            else if key == WT_ENABLED_H3_02 { draft02 = n == 1 }
             else if key == WT_ENABLED_H3 { current = n == 1 }
             else { previous = n == 1 }
         } else if key == 0x2b61 { s.peer.data = n }
         else if key == 0x2b64 { s.peer.uni = n }
         else if key == 0x2b65 { s.peer.bidi = n }
     }
-    if !datagrams || (!s.config.server && !extended) { fail .Requirements }
+    if !datagrams { fail .Requirements }
     // Draft 17 section 7.1 selects the highest mutual codepoint. Do not
     // depend on SETTINGS order or infer support from the CONNECT token.
-    if current && (s.config.profile == .Auto || s.config.profile == .Current) {
+    let profile = s.config.profile
+    let modern = !ordinary_reset(profile) && s.config.reset_stream_at
+    if current && modern && (profile == .Auto || profile == .Current || profile == .Browser) {
         s.config.profile = .Current
-    } else if previous && s.config.profile != .Current {
+    } else if previous && modern && profile != .Current {
         s.config.profile = .Previous
+    } else if legacy && (profile == .Draft07 || profile == .Browser) {
+        s.config.profile = .Draft07
+        s.peer = Limits {}
+    } else if draft02 && (profile == .Draft02 || profile == .Browser) {
+        s.config.profile = .Draft02
+        s.peer = Limits {}
     } else if s.config.profile != .Proxygen || seen.contains(WT_ENABLED_H3) ||
         seen.contains(WT_ENABLED_H3_16) || !seen.contains(0x2b61) ||
         !seen.contains(0x2b64) || !seen.contains(0x2b65) ||
         (s.peer.data == 0 && s.peer.uni == 0 && s.peer.bidi == 0) {
         fail .Requirements
     }
+    if !s.config.server && !extended && s.config.profile != .Draft02 { fail .Requirements }
     if s.peer.bidi > MAX_STREAM_COUNT || s.peer.uni > MAX_STREAM_COUNT { fail .Settings }
     s.settings = true
     s.flow = (s.peer.data != 0 || s.peer.uni != 0 || s.peer.bidi != 0) &&

@@ -1,0 +1,61 @@
+<!doctype html><meta charset=utf-8><title>Loopback WebTransport</title>
+<script>
+let step = "construct";
+const check = (condition, label) => { if (!condition) throw Error(label); };
+const result = fields => fetch("/report", {method:"POST", body:JSON.stringify({step, ...fields})});
+const payload = (n, seed) => Uint8Array.from({length:n}, (_, i) => (i * 31 + seed) & 255);
+async function verify(stream, data) {
+  const r = stream.getReader();
+  let offset = 0;
+  for (;;) {
+    const {done, value} = await r.read();
+    if (done) break;
+    for (const byte of value) check(data[offset++] === byte, "stream bytes");
+  }
+  check(offset === data.length, "stream FIN");
+}
+async function write(stream, data) {
+  const w = stream.getWriter();
+  await w.write(data);
+  await w.close();
+}
+async function run() {
+  const start = performance.now();
+  const t = new WebTransport("https://" + location.host + "/echo", {
+    serverCertificateHashes:[{algorithm:"sha-256",value:new Uint8Array(CERT_HASH)}]
+  });
+  step = "ready";
+  await t.ready;
+  const ready = performance.now();
+  step = "bidirectional";
+  async function echo(n) {
+    const b = await t.createBidirectionalStream();
+    const data = payload(16384, n);
+    await Promise.all([write(b.writable, data), verify(b.readable, data)]);
+  }
+  for (let n = 0; n < STREAM_COUNT; n += 4) {
+    await Promise.all(Array.from({length:Math.min(4, STREAM_COUNT - n)}, (_, i) => echo(n + i)));
+  }
+  const echoed = performance.now();
+  step = "unidirectional";
+  const data = payload(8192, 19);
+  const incoming = t.incomingUnidirectionalStreams.getReader();
+  await write(await t.createUnidirectionalStream(), data);
+  await verify((await incoming.read()).value, data);
+  step = "datagram";
+  const w = (t.datagrams.createWritable?.() ?? t.datagrams.writable).getWriter();
+  const r = t.datagrams.readable.getReader();
+  for (const size of [1, 256, 1024]) {
+    const ping = payload(size, 81);
+    await w.write(ping);
+    const {value} = await r.read();
+    check(value.length === size && value.every((b, i) => b === ping[i]), "datagram bytes");
+  }
+  step = "close";
+  t.close({closeCode:42,reason:"done"});
+  await t.closed;
+  return {ok:true, readyMs:Math.round(ready-start), bidiMs:Math.round(echoed-ready)};
+}
+Promise.race([run(), new Promise((_, fail) => setTimeout(() => fail(Error("timeout")), 11000))])
+  .then(result, e => result({error:String(e)}));
+</script>

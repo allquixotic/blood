@@ -1,0 +1,122 @@
+namespace webtransport
+
+priv fn browser_config(server: bool, p: Profile, reset: bool) -> Config {
+    let x = config_for(true, server)
+    x.profile = p
+    x.reset_stream_at = reset
+    x
+}
+
+test "browser profiles select the highest mutual version in either role" {
+    for reset in [false, true] {
+        for other in [Profile.Browser, Profile.Draft02, Profile.Draft07, Profile.Current, Profile.Previous] {
+            for server in [false, true] {
+                if !reset && (other == .Current || other == .Previous) { continue }
+                let c = Session.new(browser_config(false, if server { other } else { .Browser }, reset))?
+                let s = Session.new(browser_config(true, if server { .Browser } else { other }, reset))?
+                establish(mut c, mut s, true)?
+                let .Some(a) = c.negotiated() else { fail Error.Protocol }
+                let .Some(b) = s.negotiated() else { fail Error.Protocol }
+                let expected: u64 = if other == .Draft02 { 2 } else if other == .Draft07 || !reset { 7 }
+                    else if other == .Previous { 16 } else { 17 }
+                assert a.draft == expected && b.draft == expected
+                assert a.reset_stream_at == (expected >= 16) && a.reset_stream_at == b.reset_stream_at
+                assert a.flow_control == (expected >= 16) && a.flow_control == b.flow_control
+                c.datagram(b"pos")?
+                transfer(mut c, mut s, false)?
+                let events = s.take_events()
+                assert events.len() == 1 && events[0].data.to_str()? == "pos"
+            }
+        }
+    }
+}
+
+test "ordinary QUIC reset never promises reliable delivery of an H3 prefix" {
+    for p in [Profile.Draft02, Profile.Draft07] {
+        let c = Session.new(browser_config(false, .Browser, false))?
+        let s = Session.new(browser_config(true, p, false))?
+        establish(mut c, mut s, false)?
+        let id = c.open_stream(false)?
+        c.send(id, b"abc", false)?
+        transfer(mut c, mut s, true)?
+        assert (try c.reset(id, 12, 1)) is .Err(.Argument)
+        c.reset(id, 12, 0)?
+        let out = c.take_output()
+        assert out.len() == 1 && out[0].kind == .ResetAt
+        assert out[0].reliable_size == 0 && out[0].code == h3_error(12)
+        s.receive_reset(id, out[0].code, 6)?
+    }
+}
+
+test "browser mode requires an explicit Origin and HTTP/3" {
+    for p in [Profile.Browser, Profile.Draft02, Profile.Draft07] {
+        for server in [true, false] {
+            let cfg = browser_config(server, p, false)
+            cfg.h3 = false
+            assert (try Session.new(cfg)) is .Err(.Argument)
+            if p == .Draft07 { continue }
+            cfg.h3 = true
+            cfg.origin = ""
+            assert (try Session.new(cfg)) is .Err(.Argument)
+        }
+        let cc = browser_config(false, p, false)
+        cc.origin = "https://other.invalid"
+        let c = Session.new(cc)?
+        let s = Session.new(browser_config(true, p, false))?
+        transfer(mut c, mut s, false)?
+        transfer(mut s, mut c, false)?
+        transfer(mut c, mut s, false)?
+        let events = s.take_events()
+        assert events.len() == 1 && events[0].kind == .Rejected && events[0].code == 403
+    }
+}
+
+test "draft 02 and 07 require opt-in and matching SETTINGS" {
+    assert (try Session.new(browser_config(true, .Auto, false))) is .Err(.Requirements)
+    for p in [Profile.Draft07, Profile.Auto] {
+        let c = Session.new(browser_config(false, .Draft02, true))?
+        let s = Session.new(browser_config(true, p, true))?
+        assert (try transfer(mut c, mut s, true)) is .Err(.Requirements)
+        assert (try transfer(mut s, mut c, true)) is .Err(.Requirements)
+    }
+}
+
+test "draft 02 requires both version markers and exactly one Origin" {
+    let sc = browser_config(true, .Draft02, false)
+    sc.require_origin = true
+    let peer = Limits {}
+    let f: Vec<Field> = [
+        Field { name: ":method", value: "CONNECT" }, Field { name: ":protocol", value: "webtransport" },
+        Field { name: ":authority", value: sc.authority.clone() }, Field { name: ":path", value: sc.path.clone() },
+        Field { name: ":scheme", value: "https" },
+    ]
+    assert validate_request(sc, f, mut peer) == 403
+    f.push(Field { name: "origin", value: sc.origin.clone() })
+    assert validate_request(sc, f, mut peer) == 400
+    f.push(Field { name: "sec-webtransport-http3-draft02", value: "1" })
+    assert validate_request(sc, f, mut peer) == 200
+    f.push(Field { name: "sec-webtransport-http3-draft02", value: "1" })
+    assert validate_request(sc, f, mut peer) == 400
+    let cc = browser_config(false, .Draft02, false)
+    let headers: Vec<Field> = [Field { name: ":status", value: "200" }]
+    assert (try validate_response(cc, headers, mut peer)) is .Err(.Headers)
+    headers.push(Field { name: "sec-webtransport-http3-draft", value: "draft02" })
+    assert validate_response(cc, headers, mut peer)? == 200
+}
+
+test "non-browser draft 07 omits Origin only on a dedicated endpoint" {
+    let cc = browser_config(false, .Draft07, false)
+    cc.origin = ""
+    let sc = browser_config(true, .Draft07, false)
+    sc.origin = ""
+    let c = Session.new(cc)?
+    let s = Session.new(sc)?
+    establish(mut c, mut s, true)?
+    let sender = Session.new(cc)?
+    let listener = Session.new(browser_config(true, .Browser, false))?
+    transfer(mut sender, mut listener, true)?
+    transfer(mut listener, mut sender, true)?
+    transfer(mut sender, mut listener, true)?
+    let events = listener.take_events()
+    assert events.len() == 1 && events[0].kind == .Rejected && events[0].code == 403
+}

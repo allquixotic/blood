@@ -1,0 +1,74 @@
+/// Loopback client against the external Google QUICHE HTTP/3 server.
+namespace gqpeer
+
+pub fn main() fails { ulquic.Error, std.sys.IoError, webtransport.Error } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, ulquic.Aws, ulquic.TlsAbi } {
+        let args = std.os.args()
+        if args.len() != 2 { fail ulquic.Error.Invalid }
+        let port = std.num.parse_u64(args[0]) catch { _ => fail ulquic.Error.Invalid }
+        if port == 0 || port > 65535 { fail ulquic.Error.Invalid }
+        let addr = std.sys.SocketAddr.localhost(port.to_u16())
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let id = ulquic.Identity { server: false, name: "localhost", trust: args[1].clone() }
+        let c = ulquic.Connection.connect(id, ulnet.millis())?
+        defer c.destroy()
+        let end = ulnet.millis() + 12000
+        ulnet.handshake_udp(mut c, fd, addr, end)?
+        let b = ulnet.Binding.over_quic(c, false, "localhost:$port", "", .Browser, "/echo", "https://localhost:$port")?
+        let sent = Vec.filled<u8>(16384, 197)
+        let push = Vec.filled<u8>(8192, 34)
+        let ping = Vec.filled<u8>(1024, 0)
+        let bidi = std.bytes.Bytes.new()
+        let uni = std.bytes.Bytes.new()
+        let channel: u64 = 0
+        let bidi_done = false
+        let uni_done = false
+        let pong = false
+        loop {
+            b.incoming(mut c)?
+            let now = ulnet.millis()
+            if now >= end { fail ulquic.Error.Timeout }
+            for e in b.session.take_events() {
+                match e.kind {
+                    .Connected => {
+                        let .Some(n) = b.session.negotiated() else { fail webtransport.Error.Requirements }
+                        std.sys.Stdio.write_out("connected draft=${n.draft} unreliable=${n.unreliable}\n")?
+                        if n.draft != 7 || !n.unreliable { fail webtransport.Error.Requirements }
+                        channel = b.session.open_stream(false)?
+                        b.session.send(channel, sent, true)?
+                        let out = b.session.open_stream(true)?
+                        b.session.send(out, push, true)?
+                        b.session.datagram(ping)?
+                    },
+                    .Stream => {
+                        if e.id == channel && !bidi_done {
+                            bidi.push_bytes(e.data)
+                            bidi_done = e.fin
+                        } else if e.id & 3 == 3 && !uni_done {
+                            uni.push_bytes(e.data)
+                            uni_done = e.fin
+                        } else { fail webtransport.Error.Protocol }
+                    },
+                    .Datagram => {
+                        if pong || e.data != ping { fail webtransport.Error.Protocol }
+                        pong = true
+                    },
+                    _ => fail webtransport.Error.Protocol,
+                }
+            }
+            let complete = bidi_done && uni_done && pong
+            if complete {
+                if bidi.view_of() != sent || uni.view_of() != push { fail webtransport.Error.Protocol }
+                b.session.close(42, "done")?
+            }
+            b.outgoing(mut c, now)?
+            ulnet.send_udp(mut c, fd, addr, now)?
+            if complete {
+                std.sys.Stdio.write_out("verified bidi=16384 uni=8192 datagram=1024\n")?
+                return
+            }
+            ulnet.recv_udp(mut c, fd, addr, 5)?
+        }
+    }
+}

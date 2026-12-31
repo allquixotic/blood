@@ -22,12 +22,14 @@ done
 tools/net/interop.sh
 tools/net/streams.sh
 tools/webtransport/interop.sh
+tools/browser/interop.sh
+tools/quiche/interop.sh
 tools/msquic/interop.sh
 tools/proxygen/run.sh control
 tools/proxygen/run.sh samples
 tools/proxygen/run.sh "${PROXYGEN_HQ:-hq}"
 if [[ ${1:-} == --strict ]]; then
-    # Exercise both known limitations even if one fails.
+    # Exercise both diagnostic suites even if one fails.
     rc=0
     tools/msquic/interop.sh --strict || rc=1
     tools/proxygen/run.sh stock || rc=1

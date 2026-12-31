@@ -39,6 +39,8 @@ os.environ.update(CC=str(root/"tools/ftlc"), CXX=str(root/"tools/ftlc"),
 paths = {
     "ulnet":"shared/net", "nativepeer":"../tests/integration/network/native",
     "mspeer":"../tests/integration/msquic/blood",
+    "browserpeer":"../tests/integration/browser/server",
+    "gqpeer":"../tests/integration/quiche/blood",
     "wtbaton":"../tests/integration/proxygen/baton",
     "wtpeer":"../tests/integration/webtransport/peer",
     "ulstreampeer":"../tests/integration/wire/long",
