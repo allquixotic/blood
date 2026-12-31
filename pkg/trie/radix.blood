@@ -1028,7 +1028,7 @@ priv fn radix_split_node_prefix<V>(mut m: RadixMap<V>, nid: u32, split_at: u64) 
 
 @overflow(wrap)
 priv fn radix_upsert<V>(
-    mut m: RadixMap<V>, key: [u8], move val: V, keep_old: bool,
+    mut m: RadixMap<V>, key: [u8], move val: V, old: OldValue,
 ) -> Option<V> {
     let klen: u64 = key.len
     if m.root == NO_NODE {
@@ -1082,7 +1082,7 @@ priv fn radix_upsert<V>(
         pos += plen
         if pos == klen {
             if node.val_id != NO_VAL {
-                return overwrite_buf_val(mut m.values, node.val_id, move val, keep_old)
+                return overwrite_buf_val(mut m.values, node.val_id, move val, old)
             }
             node.val_id = radix_alloc_val(mut m, nid, move val)
             m.nodes.set(nid.to_u64(), node)
@@ -1107,13 +1107,13 @@ priv fn radix_upsert<V>(
 /// Inserts `(key, value)` into `m`, returning the previous value if `key` already existed.
 @inline
 pub fn RadixMap.replace<V>(mut m: RadixMap<V>, key: [u8], move val: V) -> Option<V> {
-    radix_upsert(mut m, key, move val, true)
+    radix_upsert(mut m, key, move val, .Return)
 }
 
 /// Inserts `(key, val)` into `m`, overwriting any previous value for `key`.
 @inline
 pub fn RadixMap.insert<V>(mut m: RadixMap<V>, key: [u8], move val: V) {
-    let _ = radix_upsert(mut m, key, move val, false)
+    let _ = radix_upsert(mut m, key, move val, .Discard)
 }
 
 /// Promotes an inline `KIND_TWO` or `KIND_THREE` node to `KIND_N4` before its prefix grows > 8B.

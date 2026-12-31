@@ -899,10 +899,10 @@ priv fn StrideArena.remove_prefix<K, V>(mut a: StrideArena<K, V>, nid: u32, bit_
 
 @inline
 priv fn StrideArena.replace_prefix<K, V>(
-    mut a: StrideArena<K, V>, nid: u32, bit_idx: u64, move val: V, keep_old: bool,
+    mut a: StrideArena<K, V>, nid: u32, bit_idx: u64, move val: V, old: OldValue,
 ) -> Option<V> {
     let old_vid = a.nodes[nid.to_u64()].prefixes.get(a.slab.data.view_of(), bit_idx)
-    if old_vid != NO_ID { return overwrite_buf_val(mut a.values, old_vid, move val, keep_old) }
+    if old_vid != NO_ID { return overwrite_buf_val(mut a.values, old_vid, move val, old) }
     let vid = a.alloc_val(ValOwner.prefix(nid, bit_idx), move val)
     a.insert_prefix(nid, bit_idx, vid)
     .None
@@ -967,7 +967,7 @@ priv fn StrideArena.split_skip<K: IpKey + std.Copy, V>(
 
 @overflow(wrap)
 priv fn StrideArena.replace<K: IpKey + std.Copy + std.Eq, V>(
-    mut a: StrideArena<K, V>, key: K, prefix_len: u8, move val: V, keep_old: bool,
+    mut a: StrideArena<K, V>, key: K, prefix_len: u8, move val: V, old: OldValue,
 ) -> Option<V> {
     a.ensure_root()
     let plen = prefix_len.to_u64()
@@ -991,7 +991,7 @@ priv fn StrideArena.replace<K: IpKey + std.Copy + std.Eq, V>(
         let end_bits = stride_bits + 8
         let oct = key.octet(depth)
         if plen < end_bits {
-            return a.replace_prefix(nid, prefix_bit(plen - stride_bits, oct), move val, keep_old)
+            return a.replace_prefix(nid, prefix_bit(plen - stride_bits, oct), move val, old)
         }
 
         let is_fringe = plen == end_bits
@@ -1007,7 +1007,7 @@ priv fn StrideArena.replace<K: IpKey + std.Copy + std.Eq, V>(
                 return .None
             },
             .Fringe(vid) => {
-                if is_fringe { return overwrite_buf_val(mut a.values, vid, move val, keep_old) }
+                if is_fringe { return overwrite_buf_val(mut a.values, vid, move val, old) }
                 let child = a.alloc_node(depth + 1, depth, key)
                 a.set_slot(nid, oct, Slot.node(child))
                 a.insert_prefix(child, STRIDE_ROOT_BIT, vid)
@@ -1017,7 +1017,7 @@ priv fn StrideArena.replace<K: IpKey + std.Copy + std.Eq, V>(
             .Leaf(lid) => {
                 let lf = a.leaves.get(lid.to_u64())
                 if !is_fringe && lf.is_exact(key, prefix_len) {
-                    return overwrite_buf_val(mut a.values, lf.val_id, move val, keep_old)
+                    return overwrite_buf_val(mut a.values, lf.val_id, move val, old)
                 }
                 let target_d = if !is_fringe && IpKey.compress_skips<K>() {
                     let min_bytes = std.num.min(plen, lf.prefix_len.to_u64()) >> 3
@@ -1585,13 +1585,13 @@ pub fn Ipv4Table.clear<V>(mut t: Ipv4Table<V>) { t.arena.clear() }
 /// Inserts `(net, val)` into `t`, returning the previous value if `net` was already present.
 @inline
 pub fn Ipv4Table.replace<V>(mut t: Ipv4Table<V>, net: Ipv4Net, move val: V) -> Option<V> {
-    t.arena.replace(V4Key.from_addr(net.addr()), net.prefix_len(), move val, true)
+    t.arena.replace(V4Key.from_addr(net.addr()), net.prefix_len(), move val, .Return)
 }
 
 /// Inserts `(net, val)` into `t`, overwriting any existing route for `net`.
 @inline
 pub fn Ipv4Table.insert<V>(mut t: Ipv4Table<V>, net: Ipv4Net, move val: V) {
-    let _ = t.arena.replace(V4Key.from_addr(net.addr()), net.prefix_len(), move val, false)
+    let _ = t.arena.replace(V4Key.from_addr(net.addr()), net.prefix_len(), move val, .Discard)
 }
 
 /// Borrows the value stored for the exact prefix `net`, or `.None` if absent. Zero allocations.
@@ -1700,13 +1700,13 @@ pub fn Ipv6Table.clear<V>(mut t: Ipv6Table<V>) { t.arena.clear() }
 /// Inserts `(net, val)` into `t`, returning the previous value if `net` was already present.
 @inline
 pub fn Ipv6Table.replace<V>(mut t: Ipv6Table<V>, net: Ipv6Net, move val: V) -> Option<V> {
-    t.arena.replace(V6Key.from_addr(net.addr()), net.prefix_len(), move val, true)
+    t.arena.replace(V6Key.from_addr(net.addr()), net.prefix_len(), move val, .Return)
 }
 
 /// Inserts `(net, val)` into `t`, overwriting any existing route for `net`.
 @inline
 pub fn Ipv6Table.insert<V>(mut t: Ipv6Table<V>, net: Ipv6Net, move val: V) {
-    let _ = t.arena.replace(V6Key.from_addr(net.addr()), net.prefix_len(), move val, false)
+    let _ = t.arena.replace(V6Key.from_addr(net.addr()), net.prefix_len(), move val, .Discard)
 }
 
 /// Borrows the value stored for the exact prefix `net`, or `.None` if absent. Zero allocations.
