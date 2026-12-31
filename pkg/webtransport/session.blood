@@ -5,11 +5,17 @@ namespace webtransport
 pub fn Session.new(config: Config) -> Session fails { Error } {
     check_target(config)?
     if config.profile == .Proxygen && (!config.h3 || !config.server) { fail .Argument }
-    if config.h3 && (!config.reset_stream_at || config.max_datagram == 0) { fail .Requirements }
+    let legacy = config.profile == .Browser || ordinary_reset(config.profile)
+    // Draft 07 section 3.3 allows a dedicated non-browser endpoint to omit
+    // Origin. The Browser profile always requires one, even if it selects 07.
+    let strict_origin = config.profile == .Browser || config.profile == .Draft02
+    if (legacy && !config.h3) || (strict_origin && config.origin.is_empty()) { fail .Argument }
+    if config.h3 && ((!config.reset_stream_at && !legacy) || config.max_datagram == 0) { fail .Requirements }
     if config.max_datagram > 65535 || config.bidi_streams.to_u64() + config.uni_streams.to_u64() > MAX_STREAMS / 2 {
         fail .Argument
     }
     let c = config.clone()
+    if strict_origin && c.server { c.require_origin = true }
     if !c.h3 && c.max_datagram == 0 { c.max_datagram = 1150 }
     if !c.h3 && c.server && c.profile == .Auto { c.profile = .Current }
     let local = Limits {
@@ -27,12 +33,14 @@ pub fn Session.negotiated(s: Session) -> Option<Negotiated> {
     .Some(Negotiated {
         profile: s.config.profile,
         draft: if s.config.h3 {
-            if s.config.profile == .Proxygen { 0 }
+            if s.config.profile == .Draft02 { 2 }
+            else if s.config.profile == .Draft07 { 7 }
+            else if s.config.profile == .Proxygen { 0 }
             else if s.config.profile == .Previous { 16 }
             else { DRAFT_H3 }
         } else if s.config.profile == .Previous { 0 } else { DRAFT_H2 },
         session_id: s.sid, unreliable: s.config.h3, max_datagram: s.datagram_limit(),
-        reset_stream_at: s.config.h3, flow_control: s.flow,
+        reset_stream_at: s.config.h3 && !ordinary_reset(s.config.profile), flow_control: s.flow,
         peer_data: s.peer.data, peer_uni: s.peer.uni, peer_bidi: s.peer.bidi,
     })
 }
@@ -60,6 +68,7 @@ priv fn ensure_open(s: Session) fails { Error } {
 /// Every queue has both a count limit (including empty records) and a byte limit.
 priv fn queue(mut s: Session, move w: Wire) fails { Error } {
     if s.output.len() >= MAX_RECORDS || w.data.len() > MAX_PENDING - s.queued { fail .ResourceLimit }
+    if w.kind == .ResetAt && ordinary_reset(s.config.profile) { w.reliable_size = 0 }
     s.queued += w.data.len()
     s.output.push(move w)
 }
