@@ -1,0 +1,298 @@
+// Protocol cases adapted from meta/proxygen v2026.12.28.00, b3851f54cab115d70b00858694027766ae8174a2.
+// Copyright (c) Meta Platforms, Inc. and affiliates.
+// BSD License
+//
+// For Proxygen software
+//
+// Copyright (c) Facebook, Inc. and its affiliates. All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without modification,
+// are permitted provided that the following conditions are met:
+//
+//  * Redistributions of source code must retain the above copyright notice, this
+//    list of conditions and the following disclaimer.
+//
+//  * Redistributions in binary form must reproduce the above copyright notice,
+//    this list of conditions and the following disclaimer in the documentation
+//    and/or other materials provided with the distribution.
+//
+//  * Neither the name Facebook nor the names of its contributors may be used to
+//    endorse or promote products derived from this software without specific
+//    prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+// ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+// WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+// ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+// (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+// LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+// ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+// SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+namespace webtransport
+
+// WtUtilsTest and HTTP2CodecTest. Clients send limits, never the server feature.
+test "Proxygen HTTP2 settings distinguish client and server capabilities" {
+    for server in [false, true] {
+        let cfg = config_for(false, server)
+        cfg.profile = .Previous
+        let peer = Session.new(cfg)?
+        let wire = peer.take_output()
+        let packet = wire[wire.len() - 1].data
+        assert packet[3] == 4 && packet[4] == 0
+        let wt: u64 = 0
+        let connect: u64 = 0
+        let limits: u64 = 0
+        let pos: u64 = 9
+        while pos < packet.len() {
+            let id = packet[pos].to_u64() * 256 + packet[pos + 1].to_u64()
+            let value = std.bytes.load_u32_be(packet.view_of(), pos + 2)
+            if id == 0x2b60 && value == 1 { wt += 1 }
+            if id == 8 && value == 1 { connect += 1 }
+            if id >= 0x2b61 && id <= 0x2b66 && value > 0 { limits += 1 }
+            assert id != 0x2b67
+            pos += 6
+        }
+        assert limits == 6 && connect == wt
+        assert wt == (if server { 1 } else { 0 })
+    }
+}
+
+test "Proxygen HTTP2 CONNECT waits for both server settings" {
+    for variant in 0..4 {
+        let c = Session.new(config_for(false, false))?
+        let _ = c.take_output()
+        let frame: Vec<u8> = [0,0,12,4,0,0,0,0,0,0,8,0,0,0,1,0x2b,0x60,0,0,0,1]
+        if variant & 1 == 0 { frame[14] = 0 }
+        if variant & 2 == 0 { frame[20] = 0 }
+        c.receive(0, frame.view_of(), false)?
+        let packets = c.take_output()
+        assert packets[0].data[3] == 4 && packets[0].data[4] == 1
+        assert packets.len() == (if variant == 3 { 2 } else { 1 })
+        if variant == 3 { assert packets[1].data[3] == 1 }
+    }
+}
+
+// WtUtilsTest.SupportsH3WtDownstreamUsesLocalAndPeerSettings. The HQ
+// sample server advertises draft-02, max sessions, and H3_WT_ENABLED.
+test "Proxygen HTTP3 server settings permit CONNECT with all three capabilities" {
+    for missing in 0..4 {
+        let c = Session.new(config_for(true, false))?
+        let _ = c.take_output()
+        let frame: Vec<u8> = [0,4,19,8,1,0x33,1,0xac,0x7c,0xf0,0,1,0xab,0x60,0x37,0x42,1,0x94,0xe9,0xcd,0x29,1]
+        if missing == 1 { frame[4] = 0 }
+        if missing == 2 { frame[6] = 0 }
+        if missing == 3 { frame[11] = 0 }
+        let outcome = try c.receive(3, frame.view_of(), false)
+        if missing == 0 {
+            assert outcome.is_ok()
+            let w = c.take_output()
+            assert w.len() == 1 && w[0].id == 0 && w[0].data[0] == 1
+        } else {
+            assert outcome is .Err(.Requirements)
+            assert c.take_output().is_empty()
+        }
+    }
+}
+
+// WebTransportFramerProtocolTest.Stream and StreamNoFin.
+// This particular release uses 0x3b for more data and 0x3c for FIN.
+test "Proxygen H2 stream serialization preserves the peer FIN convention" {
+    let cfg = config_for(false, true)
+    cfg.profile = .Previous
+    let s = Session.new(cfg)?
+    let c = Session.new(config_for(false, false))?
+    establish(mut c, mut s, true)?
+    let .Some(n) = c.negotiated() else { fail Error.Protocol }
+    assert n.profile == .Previous && !n.unreliable
+    let id = s.open_stream(false)?
+    assert id == 1
+    s.send(id, b"Hello, World!", false)?
+    s.send(id, b"Hello, World!", true)?
+    let w = s.take_output()
+    assert w.len() == 3
+    assert w[0].data.slice(9, 15) == b"\x99\x0b\x4d\x3b\x01\x01".to_vec()
+    assert w[1].data.slice(9, 28) == b"\x99\x0b\x4d\x3b\x0e\x01Hello, World!".to_vec()
+    assert w[2].data.slice(9, 28) == b"\x99\x0b\x4d\x3c\x0e\x01Hello, World!".to_vec()
+}
+
+// WebTransportCapsuleCodecTest.OnWTStreamCapsule. Feed independent
+// byte fixtures to the client, fragmented at every boundary.
+test "Proxygen H2 stream parser distinguishes a continuing stream from FIN" {
+    let cfg = config_for(false, true)
+    cfg.profile = .Previous
+    let s = Session.new(cfg)?
+    let c = Session.new(config_for(false, false))?
+    establish(mut c, mut s, false)?
+    let frame = b"\x00\x00\x26\x00\x00\x00\x00\x00\x01\x99\x0b\x4d\x3b\x0e\x01Hello, World!\x99\x0b\x4d\x3c\x0e\x01Hello, World!"
+    for i in 0..frame.len() { c.receive(0, frame[i..i+1], false)? }
+    let ev = c.take_events()
+    assert ev.len() == 2 && !ev[0].fin && ev[1].fin
+    for e in ev {
+        assert e.kind == .Stream && e.id == 1 && e.data.to_str()? == "Hello, World!"
+    }
+}
+
+// WebTransportFramerProtocolTest.ResetStream and StopSending.
+test "Proxygen H2 reset and stop encode a four-byte application code and reliable size" {
+    let cfg = config_for(false, true)
+    cfg.profile = .Previous
+    let s = Session.new(cfg)?
+    let c = Session.new(config_for(false, false))?
+    establish(mut c, mut s, false)?
+    let id = s.open_stream(false)?
+    s.send(id, b"0123456789abcdef", false)?
+    transfer(mut s, mut c, true)?
+    let _ = c.take_events()
+    s.stop(id, 0x12345678)?
+    s.reset(id, 0x12345678, 16)?
+    let w = s.take_output()
+    assert w.len() == 2
+    assert w[0].data.slice(9,19) == b"\x99\x0b\x4d\x3a\x05\x01\x92\x34\x56\x78".to_vec()
+    assert w[1].data.slice(9,20) == b"\x99\x0b\x4d\x39\x06\x01\x92\x34\x56\x78\x10".to_vec()
+    for packet in w { feed(mut c, packet, true)? }
+    let ev = c.take_events()
+    assert ev.len() == 2 && ev[0].kind == .Stop && ev[1].kind == .Reset
+    for event in ev { assert event.code == 0x12345678 && event.id == id }
+}
+
+// WebTransportFramerTest, WebTransportCapsuleCodecTest. DRAIN and CLOSE
+// use four-byte and two-byte QUIC varints. CLOSE uses a fixed-width application code.
+test "Proxygen DRAIN and CLOSE survive capsule fragmentation on H2 and H3" {
+    for h3 in [false, true] {
+        let cfg = config_for(h3, true)
+        cfg.profile = .Previous
+        let c = Session.new(config_for(h3, false))?
+        let s = Session.new(cfg)?
+        establish(mut c, mut s, false)?
+        let body = b"\x80\x00\x78\xae\x00\x68\x43\x08\x12\x34\x56\x78done"
+        if h3 {
+            c.receive(0, b"\x00\x10", false)?
+        } else {
+            c.receive(0, b"\x00\x00\x10\x00\x00\x00\x00\x00\x01", false)?
+        }
+        for i in 0..body.len() { c.receive(0, body[i..i+1], false)? }
+        let e = c.take_events()
+        assert e.len() == 2 && e[0].kind == .Drain && e[1].kind == .Closed
+        assert e[1].code == 0x12345678 && e[1].data.to_str()? == "done"
+        assert c.peer_closed() && !c.peer_fin()
+    }
+}
+
+// DeviousBatonClient.cpp sends the three flow fields and H3_DATAGRAM.
+// The internal WT_ENABLED option is omitted by HQUtils.cpp when serialized.
+test "Proxygen Devious Baton requires explicit H3 server opt-in and the WT flow fields" {
+    let preface = b"\x00\x04\x10\x33\x01\x6b\x61\x81\x00\x00\x00\x6b\x64\x40\x64\x6b\x65\x40\x64"
+    for mode in [Profile.Auto, Profile.Current, Profile.Previous, Profile.Proxygen] {
+        let cfg = config_for(true, true)
+        cfg.profile = mode
+        cfg.path = "/webtransport/devious-baton?version=0&count=1&baton=255"
+        let s = Session.new(cfg)?
+        let _ = s.take_output()
+        if mode != .Proxygen {
+            assert (try s.receive(2, preface, false)) is .Err(.Requirements)
+            continue
+        }
+        s.receive(2, preface, false)?
+        let headers = std.bytes.Bytes.new()
+        headers.push_u16_be(0)
+        pack_field(true, mut headers, ":method", "CONNECT")
+        pack_field(true, mut headers, ":scheme", "https")
+        pack_field(true, mut headers, ":authority", cfg.authority)
+        pack_field(true, mut headers, ":path", cfg.path)
+        pack_field(true, mut headers, ":protocol", "webtransport")
+        let request = envelope(1, headers.view_of())?
+        s.receive(0, request.view_of(), false)?
+        let .Some(n) = s.negotiated() else { fail Error.Protocol }
+        assert n.profile == .Proxygen && n.draft == 0 && n.unreliable
+        assert n.peer_data == 16777216 && n.peer_bidi == 100 && n.peer_uni == 100
+        let id = s.open_stream(true)?
+        s.send(id, b"baton", true)?
+        let w = s.take_output()
+        assert w.len() == 3 && w[1].id == id && w[1].data == b"\x40\x54\x00".to_vec()
+        assert w[2].id == id && w[2].fin && w[2].data.to_str()? == "baton"
+    }
+}
+
+test "Proxygen H3 server does not infer WebTransport from DATAGRAM or a disabled setting" {
+    for i in 0..5 {
+        let cfg = config_for(true, true)
+        cfg.profile = .Proxygen
+        let s = Session.new(cfg)?
+        let frame: Vec<u8> = [0,4,11,0x33,1,0x6b,0x61,4,0x6b,0x64,4,0x6b,0x65,4]
+        if i == 0 { frame[4] = 0 }
+        if i == 1 { frame[6] = 0x71 }
+        if i == 2 { frame[9] = 0x74 }
+        if i == 3 { frame[12] = 0x75 }
+        if i == 4 {
+            frame[2] = 16
+            frame.push_bytes(b"\xac\x7c\xf0\x00\x00")
+        }
+        assert (try s.receive(2, frame.view_of(), false)) is .Err(.Requirements)
+        assert s.is_closed()
+    }
+}
+
+// FlowControllerTest.ReserveWithinLimit, ReserveExceedsLimit,
+// GrantIncreasesMaxOffset and GetAvailable, at the Session API.
+test "Proxygen blocked sends reserve no bytes before new session credit" {
+    for h3 in [false, true] {
+        let cfg = config_for(h3, true)
+        cfg.profile = .Previous
+        cfg.session_window = 4
+        let c = Session.new(config_for(h3, false))?
+        let s = Session.new(cfg)?
+        establish(mut c, mut s, false)?
+        let id = c.open_stream(false)?
+        c.send(id, b"123", false)?
+        assert (try c.send(id, b"45", false)) is .Err(.Blocked)
+        c.send(id, b"4", false)?
+        assert (try c.send(id, b"5", true)) is .Err(.Blocked)
+        if h3 { c.receive(0, b"\x00\x06\x99\x0b\x4d\x3d\x01\x05", false)? }
+        else { c.receive(0, b"\x00\x00\x06\x00\x00\x00\x00\x00\x01\x99\x0b\x4d\x3d\x01\x05", false)? }
+        c.send(id, b"5", true)?
+        let .Some(n) = c.negotiated() else { fail Error.Protocol }
+        assert n.peer_data == 5
+    }
+}
+
+// WebTransportFramerProtocolTest.MaxStreamData and MaxStreams.
+test "Proxygen H2 stream credit and uni and bidi grants remain independent" {
+    let cfg = config_for(false, true)
+    cfg.profile = .Previous
+    cfg.bidi_streams = 1
+    cfg.uni_streams = 1
+    cfg.stream_window = 3
+    let c = Session.new(config_for(false, false))?
+    let s = Session.new(cfg)?
+    establish(mut c, mut s, true)?
+    let b = c.open_stream(false)?
+    let u = c.open_stream(true)?
+    c.send(b, b"abc", false)?
+    assert (try c.send(b, b"d", true)) is .Err(.Blocked)
+    assert (try c.open_stream(true)) is .Err(.Blocked)
+    assert (try c.open_stream(false)) is .Err(.Blocked)
+    c.receive(0, b"\x00\x00\x0d\x00\x00\x00\x00\x00\x01\x99\x0b\x4d\x3e\x02\x00\x04\x99\x0b\x4d\x40\x01\x02", false)?
+    c.send(b, b"d", true)?
+    let next = c.open_stream(true)?
+    assert next == u + 4
+    assert (try c.open_stream(false)) is .Err(.Blocked)
+    c.receive(0, b"\x00\x00\x06\x00\x00\x00\x00\x00\x01\x99\x0b\x4d\x3f\x01\x02", false)?
+    assert c.open_stream(false)? == b + 4
+}
+
+// WebTransportCapsuleCodecTest.OnPaddingCapsule and OnDatagram.
+// Multiple capsule boundaries occur inside the same HTTP/2 DATA frame.
+test "Proxygen zero padding and binary datagrams in adjacent capsules" {
+    let cfg = config_for(false, true)
+    cfg.profile = .Previous
+    let c = Session.new(config_for(false, false))?
+    let s = Session.new(cfg)?
+    establish(mut c, mut s, false)?
+    c.receive(0, b"\x00\x00\x0f\x00\x00\x00\x00\x00\x01\x99\x0b\x4d\x38\x03\x00\x00\x00\x00\x03\x00\x01\xff\x00\x00", false)?
+    let ev = c.take_events()
+    assert ev.len() == 2 && ev[0].kind == .Datagram && ev[1].kind == .Datagram
+    assert ev[0].data == b"\x00\x01\xff".to_vec() && ev[1].data.is_empty()
+}

@@ -54,6 +54,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `quic` (early): QUIC through ngtcp2 and OpenSSL
 - `tls`, `tls.io`: TLS 1.3 and certificate checks; only `tls.io` uses sockets (unaudited; not for production)
 - `tls.awslc` (early): AWS-LC `tls.Tls`
+- `webtransport` (early): WebTransport over H2 and H3
 
 ## Text and search
 
