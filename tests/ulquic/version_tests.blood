@@ -1,0 +1,30 @@
+namespace ulquic
+
+test "Version Negotiation returns reversed IDs and v1 for an mvfst long header" {
+    provide { Aws } {
+        let first: Vec<u8> = Vec.filled(MTU, 0)
+        let header = b"\xc0\xfa\xce\xb0\x02\x08abcdefgh\x03xyz"
+        for i in 0..header.len() { first[i] = header[i] }
+        let .Some(reply) = version_reply(first)? else { fail Error.Invalid }
+        assert reply[0] & 0xc0 == 0xc0
+        assert reply.view_range(1, reply.len()) == b"\x00\x00\x00\x00\x03xyz\x08abcdefgh\x00\x00\x00\x01"
+        assert version_reply(first.view_range(0, MTU - 1))?.is_none()
+        first[0] = 0x40
+        assert version_reply(first)?.is_none()
+        first[0] = 0x80
+        first[5] = 255
+        first[261] = 255
+        let .Some(long) = version_reply(first)? else { fail Error.Invalid }
+        assert long.len() == 521 && long[5] == 255 && long[261] == 255
+    }
+}
+
+test "Version Negotiation never responds to v1 or another negotiation" {
+    provide { Aws } {
+        let first: Vec<u8> = Vec.filled(MTU, 0)
+        first[0] = 0xc0
+        assert version_reply(first)?.is_none()
+        first[4] = 1
+        assert version_reply(first)?.is_none()
+    }
+}

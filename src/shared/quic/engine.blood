@@ -1,0 +1,236 @@
+namespace ulquic
+
+// Only the caller's most recent packet can still be waiting for a blocked
+// UDP write. Retain accounting for a replaceable packet until the next poll.
+@derive(Copy)
+priv struct HeldDatagram {
+    packet: u64
+    deadline: u64
+    had_ack: bool
+    epoch: u64
+    acknowledged: bool
+    last_tx: u64
+    restart: bool
+}
+
+priv struct Engine {
+    spaces: [Space; 3]
+    recovery: Recovery = Recovery {}
+    epoch: Epoch = Epoch {}
+    failed_packets: u64 = 0
+    channels: Channels
+    local: Vec<u8>
+    original: Vec<u8>
+    remote: Vec<u8>
+    retry: Option<Vec<u8>> = .None
+    token: Vec<u8> = []
+    observed: bool = false
+    validated: bool = false
+    established: bool = false
+    confirmed: bool = false
+    closed: bool = false
+    closing: bool = false
+    received: u64 = 0
+    sent: u64 = 0
+    last: u64
+    last_rx: u64
+    last_tx: u64
+    restart: bool = true
+    held: Option<HeldDatagram> = .None
+    idle: u64 = MAX_IDLE
+    expired_datagrams: u64 = 0
+    discarded_packets: u64 = 0
+    obsolete_frames: u64 = 0
+    datagrams: u64 = 0
+    remote_cids: Vec<u64> = []
+}
+
+priv fn space_id(level: Level) -> u64 {
+    match level { .Initial => 0, .Handshake => 1, .Application => 2 }
+}
+
+priv fn at_level(index: u64) -> Level {
+    if index == 0 { .Initial } else if index == 1 { .Handshake } else { .Application }
+}
+
+priv fn start_space(id: [u8], server: bool) -> Space needs { Aws } fails { Error } {
+    Space { read: .Some(initial_keys(id, !server)?), write: .Some(initial_keys(id, server)?) }
+}
+
+priv fn queue_crypto(mut s: Space, bytes: [u8]) fails { Error } {
+    let p: u64 = 0
+    while p < bytes.len() {
+        let n = std.num.min(896, bytes.len() - p)
+        let frame = encoded(6, [s.sent_crypto, n], bytes[p..p+n])?
+        queue(mut s, Pending { data: frame })?
+        p += n
+        s.sent_crypto += n
+    }
+}
+
+priv fn sync_tls(mut e: Engine, tls: Tls) needs { TlsAbi, Aws } fails { Error } {
+    for i in 0..3 {
+        if e.spaces[i].retired { continue }
+        let level = at_level(i)
+        if i != 0 {
+            if e.spaces[i].read.is_none() { e.spaces[i].read = take_keys(tls, level, false)? }
+            if e.spaces[i].write.is_none() { e.spaces[i].write = take_keys(tls, level, true)? }
+        }
+        let bytes = take_flight(tls, level)?
+        if !bytes.is_empty() { queue_crypto(mut e.spaces[i], bytes)? }
+    }
+    if tls.ready() && !e.established {
+        let params = peer_parameters(tls)?
+        let limits = read_parameters(params, e.channels.server, e.remote, e.original, e.retry)?
+        if limits.idle_ms != 0 { e.idle = std.num.min(limits.idle_ms, MAX_IDLE) }
+        e.channels.limits = limits
+        let .Some(read) = e.spaces[2].read.take() else { fail .Tls }
+        let next = advance_key(read) catch { err => { clear_keys(mut read); fail err } }
+        e.epoch.next = .Some(move next)
+        wipe_bytes(mut read.future)
+        e.spaces[2].read = .Some(move read)
+        e.established = true
+        if e.channels.server {
+            e.confirmed = true
+            queue(mut e.spaces[2], Pending { data: [0x1e] })?
+        }
+    }
+}
+
+priv fn retry_initial(mut e: Engine, h: Header, packet: [u8]) needs { Aws } fails { Error } {
+    if e.channels.server || e.retry.is_some() || e.observed || h.src == e.original || h.token.len() > 224 {
+        fail .Discard
+    }
+    verify_retry(e.original, packet)?
+    let s = start_space(h.src, false)?
+    // Keep the original ClientHello and packet number across Retry.
+    s.next = e.spaces[0].next
+    s.sent_crypto = e.spaces[0].sent_crypto
+    for sent in e.spaces[0].outstanding {
+        if sent.payload.reliable { s.pending.push_back(sent.payload.clone()) }
+    }
+    while e.spaces[0].pending.pop_front() is .Some(item) { s.pending.push_back(move item) }
+    discard_space(mut e.spaces[0], mut e.recovery)
+    e.spaces[0] = s
+    e.remote = h.src.clone()
+    e.retry = .Some(h.src.clone())
+    e.token = h.token.clone()
+}
+
+priv fn clock_step(mut e: Engine, now: u64) fails { Error } {
+    if now < e.last || now > MAX_INT { fail .Invalid }
+    if e.closed { fail .Closed }
+    e.last = now
+    expire_keys(mut e)
+    let idle = std.num.max(e.idle, 3 * (e.recovery.smoothed + 4 * e.recovery.deviation + e.channels.limits.ack_delay))
+    if now - std.num.max(e.last_rx, e.last_tx) >= idle {
+        e.closed = true
+        fail .Timeout
+    }
+}
+
+priv fn actions(mut e: Engine, mut tls: Tls, level: Level, f: Frame) needs { TlsAbi, Aws } fails { Error } {
+    let index = space_id(level)
+    let kind = f.kind
+    if kind == 0 || kind == 1 { return }
+    if kind == 2 || kind == 3 {
+        let l = e.channels.limits.delay_exponent
+        let delay = if level == .Application && e.confirmed {
+            let scaled = (std.num.min(f.offset, 0xffffffff) << l) / 1000
+            std.num.min(scaled, e.channels.limits.ack_delay)
+        } else { 0 }
+        // An Initial ACK cannot prove that the server validated our
+        // address. Keep backing off until Handshake ACK or confirmation.
+        let validated = e.channels.server || e.confirmed || level == .Handshake || e.spaces[1].largest_acked.is_some()
+        acknowledge(mut e.channels, mut e.spaces[index], mut e.recovery, f, e.last, delay, validated)?
+    } else if kind == 6 {
+        let data = push_data(mut e.spaces[index].handshake, f.offset, f.bytes, false, 65536)?
+        if !data.is_empty() {
+            feed_crypto(mut tls, level, data)?
+            sync_tls(mut e, tls)?
+        }
+    } else if kind == 0x1c || kind == 0x1d {
+        e.closed = true
+        event(mut e.channels, Delivery { kind: .Closed, code: f.code, data: f.bytes.clone() })?
+    } else if kind == 4 || kind == 0x24 || (kind >= 8 && kind <= 15) {
+        receive_stream(mut e.channels, mut e.spaces[2], f)?
+    } else if kind == 5 {
+        if retired(e.channels, f.id) {
+            if f.id & 2 != 0 && !local_id(e.channels.server, f.id) { fail .Protocol }
+            return
+        }
+        let _ = stream_index(mut e.channels, f.id, true, false)?
+        event(mut e.channels, Delivery { kind: .Stop, id: f.id, code: f.code })?
+    } else if kind == 7 {
+        if e.channels.server { fail .Protocol }
+        // No session resumption or 0-RTT. Do not persist NEW_TOKEN.
+    } else if kind >= 0x10 && kind <= 0x13 { credit(mut e.channels, f)? }
+    else if kind >= 0x14 && kind <= 0x17 {
+        // Receiver credit is replenished on consumption, independent of BLOCKED.
+        return
+    } else if kind == 0x18 {
+        if e.remote.is_empty() { fail .Protocol }
+        if f.offset != 0 { fail .Unsupported }
+        if !e.remote_cids.contains(f.id) {
+            if e.remote_cids.len() >= 3 { fail .Limit }
+            e.remote_cids.push(f.id)
+        }
+    } else if kind == 0x19 {
+        // We issue no spare connection IDs on a fixed path.
+        fail .Protocol
+    } else if kind == 0x1a {
+        queue(mut e.spaces[2], Pending { data: encoded(0x1b, [], f.bytes)?, reliable: false })?
+    } else if kind == 0x1b { return }
+    else if kind == 0x1e {
+        if e.channels.server { fail .Protocol }
+        e.confirmed = true
+    } else if kind == 0x30 || kind == 0x31 {
+        if f.bytes.len() + 1 + (if kind == 0x31 { width(f.bytes.len()) } else { 0 }) > MTU { fail .Protocol }
+        event(mut e.channels, Delivery { kind: .Datagram, data: f.bytes.clone() })?
+    } else { fail .Protocol }
+}
+
+priv fn accept_packet(mut e: Engine, mut tls: Tls, h: Header, packet: [u8]) needs { TlsAbi, Aws } fails { Error } {
+    let initial = h.level == .Initial
+    let server = e.channels.server
+    if h.dst != e.local && !(server && initial && h.dst == e.original) { fail .Discard }
+    if h.retry { return retry_initial(mut e, h, packet)? }
+    if h.level != .Application && e.observed && h.src != e.remote { fail .Discard }
+    if !server && !h.token.is_empty() { fail .Discard }
+    let i = space_id(h.level)
+    if i == 2 && !e.established { fail .Discard }
+    let plain = unprotect(mut e, h, packet) catch {
+        Error.Discard => {
+            e.failed_packets += 1
+            if e.failed_packets >= FAILURE_BUDGET { e.closed = true; fail Error.Limit }
+            fail Error.Discard
+        },
+        _ => ?,
+    }
+    if !e.observed && initial {
+        e.remote = h.src.clone()
+        e.observed = true
+    }
+    if !remember(mut e.spaces[i].received, plain.number)? {
+        e.spaces[i].ack = true
+        return
+    }
+    e.last_rx = e.last
+    e.restart = true
+    if h.level == .Handshake && server && !e.validated {
+        e.validated = true
+        discard_space(mut e.spaces[0], mut e.recovery)
+    }
+    let p: u64 = 0
+    while p < plain.frames.len() {
+        let f = parse_frame(plain.frames, mut p, h.level)?
+        if f.kind == 1 || (f.kind > 3 && f.kind != 0x1c && f.kind != 0x1d) { e.spaces[i].ack = true }
+        if i == 2 && (f.kind == 2 || f.kind == 3) && f.id >= e.epoch.write_first {
+            if plain.phase != e.epoch.phase { fail .Protocol }
+            if e.epoch.acknowledged.is_none() { e.epoch.acknowledged = .Some(e.last) }
+        }
+        actions(mut e, mut tls, h.level, f)?
+        if e.closed { return }
+    }
+    if e.confirmed && !e.spaces[1].retired { discard_space(mut e.spaces[1], mut e.recovery) }
+}

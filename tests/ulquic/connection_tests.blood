@@ -1,0 +1,133 @@
+namespace ulquic
+
+priv fn first_flight(mut client: Connection, now: u64) -> Vec<u8> needs { Aws } fails { Error } {
+    let .Some(packet) = client.transmit(now)? else { fail .Invalid }
+    assert packet.len() == MTU
+    packet
+}
+
+priv fn pump(mut from: Connection, mut to: Connection, now: u64) -> u64 needs { TlsAbi, Aws } fails { Error } {
+    let n: u64 = 0
+    while from.transmit(now)? is .Some(packet) {
+        assert packet.len() <= MTU
+        to.receive(packet, now)?
+        n += 1
+        if n > 1024 { fail .Limit }
+    }
+    n
+}
+
+priv fn settle(mut client: Connection, mut server: Connection, start: u64) -> u64 needs { TlsAbi, Aws } fails { Error } {
+    let now = start
+    for _ in 0..50 {
+        let n = pump(mut server, mut client, now)?
+        let m = pump(mut client, mut server, now)?
+        if m + n == 0 && client.confirmed() && server.confirmed() { return now }
+        now += 30
+    }
+    fail .Timeout
+}
+
+test "QUIC over TLS 1.3 negotiates stream and unreliable delivery in one session" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let c = Connection.connect(fixture(false), 0)?
+        defer c.destroy()
+        let s = Connection.accept(fixture(true), first_flight(mut c, 0)?, 0)?
+        defer s.destroy()
+        let now = settle(mut c, mut s, 1)?
+        assert c.ready() && s.ready()
+        assert c.limits().reset_at && s.limits().reset_at
+        let max = c.datagram_limit()
+        assert max == 1170
+        let data: Vec<u8> = Vec.filled(max, 42)
+        c.datagram(data, now + 100)?
+        let huge: Vec<u8> = Vec.filled(max + 1, 2)
+        assert (try c.datagram(huge, now + 100)).is_err()
+        c.send(4, [7,8], true)?
+        let .Some(packet) = c.transmit(now)? else { fail Error.Invalid }
+        assert packet.len() == MTU
+        s.receive(packet, now)?
+        s.receive(packet, now)?
+        let _ = pump(mut c, mut s, now)?
+        let events = s.take_events()
+        assert events.len() == 2
+        assert events[0].kind == .Datagram && events[0].data == data
+        assert events[1].kind == .Stream && events[1].fin && events[1].data == [7,8]
+        s.send(4, [2], true)?
+        s.send(3, [1,2], true)?
+        let _ = pump(mut s, mut c, now)?
+        let responses = c.take_events()
+        assert responses.len() == 2 && responses[1].id == 3
+        assert (try c.send(3, [1], true)).is_err()
+        s.close(9)?
+        let _ = pump(mut s, mut c, now)?
+        assert c.closed() && s.closed()
+    }
+}
+
+test "lost Initial, expired positions, out-of-order stream and partial reset" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let c = Connection.connect(fixture(false), 0)?
+        defer c.destroy()
+        let lost = first_flight(mut c, 0)?
+        // AWS-LC may split a large ClientHello across multiple Initial packets.
+        let rest: Vec<Vec<u8>> = []
+        while c.transmit(0)? is .Some(packet) { rest.push(move packet) }
+        assert c.transmit(100)?.is_none()
+        let retry = first_flight(mut c, 1100)?
+        assert retry != lost
+        let s = Connection.accept(fixture(true), retry, 1100)?
+        defer s.destroy()
+        for part in rest { s.receive(part, 1100)? }
+        let now = settle(mut c, mut s, 1101)?
+        for i in 0..64 { c.datagram([i.to_u8()], now + 1)? }
+        let data: Vec<u8> = Vec.filled(2900, 9)
+        c.send(0, data, false)?
+        c.reset(0, 42, 1100)?
+        let .Some(a) = c.transmit(now + 5)? else { fail Error.Invalid }
+        let .Some(b) = c.transmit(now + 5)? else { fail Error.Invalid }
+        let .Some(reset) = c.transmit(now + 5)? else { fail Error.Invalid }
+        s.receive(reset, now + 5)?
+        s.receive(b, now + 5)?
+        assert s.take_events().is_empty()
+        s.receive(a, now + 6)?
+        let hits = s.take_events()
+        assert hits.len() == 2
+        assert hits[0].kind == .Stream && hits[0].data == data.slice(0, 1100)
+        assert hits[1].kind == .Reset && hits[1].final_size == 2900 && hits[1].code == 42
+        assert c.expired_datagrams() == 64 && c.obsolete_frames() > 0
+        assert c.dropped() == 64 + c.obsolete_frames() + c.discarded_packets()
+    }
+}
+
+test "a lost datagram is never replayed while a lost stream fragment is recovered" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let c = Connection.connect(fixture(false), 0)?
+        defer c.destroy()
+        let s = Connection.accept(fixture(true), first_flight(mut c, 0)?, 0)?
+        defer s.destroy()
+        let now = settle(mut c, mut s, 1)?
+        c.datagram([9], now + 3000)?
+        c.send(4, Vec.filled<u8>(5000, 44), true)?
+        assert c.transmit(now)?.is_some()
+        assert c.transmit(now)?.is_some()
+        let _ = pump(mut c, mut s, now)?
+        assert s.take_events().is_empty()
+        let _ = settle(mut c, mut s, now + 10)?
+        let events = s.take_events()
+        assert events.len() == 1 && events[0].kind == .Stream
+        assert events[0].data.len() == 5000 && events[0].fin
+        assert c.losses() == 2
+        assert (try c.transmit(now + 60000)).is_err()
+    }
+}
+
+test "RFC 9001 Retry integrity covers the original destination" {
+    provide { Aws } {
+        let packet = std.enc.hex_decode_vec("ff000000010008f067a5502a4262b5746f6b656e04a265ba2eff4d829058fb3f0f2496ba")?
+        let id = std.enc.hex_decode_vec("8394c8f03e515708")?
+        verify_retry(id, packet)?
+        id[0] = 0
+        assert (try verify_retry(id, packet)).is_err()
+    }
+}

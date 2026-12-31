@@ -1,0 +1,140 @@
+namespace ulnet
+
+priv fn transfer(mut from: ulquic.Connection, mut to: ulquic.Connection, now: u64) -> u64
+    needs { ulquic.Aws, ulquic.TlsAbi } fails { ulquic.Error } {
+    let packets: u64 = 0
+    while from.transmit(now)? is .Some(bytes) {
+        to.receive(bytes, now)?
+        packets += 1
+        if packets >= 1024 { fail .Limit }
+    }
+    packets
+}
+
+priv fn drain_pair(mut c: ulquic.Connection, mut s: ulquic.Connection, start: u64) -> u64
+    needs { ulquic.Aws, ulquic.TlsAbi } fails { ulquic.Error } {
+    for step in 0..100 {
+        let now = start + step
+        let a = transfer(mut c, mut s, now)?
+        let b = transfer(mut s, mut c, now)?
+        if a + b == 0 && c.confirmed() && s.confirmed() { return now }
+    }
+    fail .Timeout
+}
+
+priv fn enqueue(mut b: Binding, move wire: webtransport.Wire, deadline: u64) {
+    b.queued += wire.data.len()
+    b.backlog.push_back(Batch { wire: move wire, deadline })
+}
+
+test "a blocked stream preserves a partial write and FIN while commands and live datagrams pass" {
+    provide { std.sys.Host, ulquic.Aws, ulquic.TlsAbi } {
+        let pki = std.sys.Env.var("UL_TEST_PKI") ?? fail ulquic.Error.Certificate
+        let c = ulquic.Connection.connect(ulquic.Identity { name: "localhost", trust: "$pki/ca.crt" }, 0)?
+        defer c.destroy()
+        let .Some(initial) = c.transmit(0)? else { fail ulquic.Error.Invalid }
+        let identity = ulquic.Identity { server: true, chain: "$pki/leaf.crt", key_file: "$pki/leaf.key" }
+        let s = ulquic.Connection.accept(identity, initial, 0)?
+        defer s.destroy()
+        let now = drain_pair(mut c, mut s, 1)?
+        let b = Binding.over_quic(c, false, "localhost")?
+        // Inject wire records directly to isolate QUIC stream credit from
+        // the separate WebTransport session-level window.
+        let _ = b.session.take_output()
+        let capacity = c.limits().uni
+        assert capacity >= 16
+        c.send(2, Vec.filled<u8>(capacity - 4, 0), false)?
+        enqueue(mut b, webtransport.Wire { id: 2, data: [1,2,3,4,5,6,7,8] }, now + 250)
+        enqueue(mut b, webtransport.Wire { id: 2, data: [9,10,11,12], fin: true }, now + 250)
+        enqueue(mut b, webtransport.Wire { id: 0, data: [93], fin: true }, now + 250)
+        enqueue(mut b, webtransport.Wire { kind: .Datagram, data: [90] }, now)
+        enqueue(mut b, webtransport.Wire { kind: .Datagram, data: [91] }, now + 250)
+        b.outgoing(mut c, now)?
+        assert b.queued_records() == 2 && b.queued_bytes() == 8
+        assert b.pending() && b.can_flush() && b.dropped() == 1
+        assert b.expired_datagrams() == 1 && b.blocked_datagrams() == 0
+        // A second turn without an ACK must not move the suffix or FIN.
+        b.outgoing(mut c, now)?
+        assert b.queued_records() == 2 && b.queued_bytes() == 8
+        let resumed = drain_pair(mut c, mut s, now)?
+        let received = std.bytes.Bytes.new()
+        let command = false
+        let movement = false
+        for d in s.take_events() {
+            if d.kind == .Datagram { assert d.data == [91] && !movement; movement = true }
+            else if d.id == 0 { assert d.data == [93] && d.fin && !command; command = true }
+            else {
+                assert d.id == 2 && d.kind == .Stream && !d.fin
+                received.push_bytes(d.data)
+            }
+        }
+        assert command && movement && received.len() == capacity
+        assert received.view_of()[capacity-4..capacity].to_vec() == [1,2,3,4]
+        b.outgoing(mut c, resumed)?
+        assert !b.pending() && b.queued_bytes() == 0
+        let _ = drain_pair(mut c, mut s, resumed)?
+        let events = s.take_events()
+        assert events.len() == 2 && events[0].id == 2 && events[1].id == 2
+        assert !events[0].fin && events[0].data == [5,6,7,8]
+        assert events[1].fin && events[1].data == [9,10,11,12]
+    }
+}
+
+test "binding high water reserves room for ordered records and caps empty writes" {
+    let session = webtransport.Session.new(webtransport.Config { authority: "localhost", h3: false })?
+    let b = Binding { session: move session }
+    assert b.can_flush()
+    for _ in 0..1281 { enqueue(mut b, webtransport.Wire { id: 1, fin: true }, 0) }
+    assert !b.can_flush() && b.queued_bytes() == 0
+    let _ = b.backlog.pop_front()
+    assert b.can_flush()
+    enqueue(mut b, webtransport.Wire { data: Vec.filled<u8>(MAX_BYTES - 131071, 0) }, 0)
+    let _ = b.backlog.pop_front()
+    assert !b.can_flush()
+}
+
+test "QUIC queueing never renews a near-expired application datagram" {
+    provide { std.sys.Host, ulquic.Aws, ulquic.TlsAbi } {
+        let pki = std.sys.Env.var("UL_TEST_PKI") ?? fail ulquic.Error.Certificate
+        let c = ulquic.Connection.connect(ulquic.Identity { name: "localhost", trust: "$pki/ca.crt" }, 0)?
+        defer c.destroy()
+        let .Some(initial) = c.transmit(0)? else { fail ulquic.Error.Invalid }
+        let identity = ulquic.Identity { server: true, chain: "$pki/leaf.crt", key_file: "$pki/leaf.key" }
+        let s = ulquic.Connection.accept(identity, initial, 0)?
+        defer s.destroy()
+        let now = drain_pair(mut c, mut s, 1)?
+        let client = Binding.over_quic(c, false, "localhost")?
+        let server = Binding.over_quic(s, true, "localhost")?
+        for _ in 0..8 {
+            client.outgoing(mut c, now)?
+            server.outgoing(mut s, now)?
+            now = drain_pair(mut c, mut s, now)?
+            client.incoming(mut c)?
+            server.incoming(mut s)?
+            if client.session.is_connected() && server.session.is_connected() { break }
+        }
+        assert client.session.is_connected() && server.session.is_connected()
+        let _ = client.session.take_events()
+        let _ = server.session.take_events()
+        client.session.datagram([1], now + 1)?
+        client.session.datagram([2], now + 2)?
+        client.session.datagram([3], now + 3)?
+        client.session.datagram([4])?
+        client.outgoing(mut c, now + 1)?
+        assert client.dropped() == 1 && client.expired_datagrams() == 1 && client.blocked_datagrams() == 0
+        let dropped = c.dropped()
+        let expired = c.expired_datagrams()
+        let _ = transfer(mut c, mut s, now + 2)?
+        assert c.dropped() == dropped + 1 && c.expired_datagrams() == expired + 1
+        server.incoming(mut s)?
+        let events = server.session.take_events()
+        assert events.len() == 2 && events[0].data == [3] && events[1].data == [4]
+        // Fill the packet engine's replaceable-datagram budget, then
+        // present a fresh update. Congestion and expiry are distinct.
+        for i in 0..64 { c.datagram([i.to_u8()], now + 250)? }
+        client.session.datagram([5])?
+        client.outgoing(mut c, now + 3)?
+        assert client.dropped() == 2 && client.expired_datagrams() == 1 && client.blocked_datagrams() == 1
+        assert !client.pending()
+    }
+}

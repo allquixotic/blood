@@ -1,0 +1,102 @@
+namespace ulquic
+
+test "rolling stream credit retains out-of-order holes and recent final-size checks while bounding history" {
+    let c = Channels { server: true }
+    let s = Space {}
+    // Keep the uni control stream open. Complete every other stream in
+    // reverse order inside each advertised window, then fill the holes.
+    receive_stream(mut c, mut s, Frame { kind: 14, id: 2, bytes: [1] })?
+    let too_high = Frame { kind: 15, id: 2 + LOCAL_STREAMS * 4, bytes: [1], fin: true }
+    assert (try receive_stream(mut c, mut s, too_high)) is .Err(.FlowControl)
+    for group in 0..32 {
+        for parity in 0..2 {
+            for offset in 0..64 {
+                let index = 1 + group * 128 + 126 - offset * 2 + parity
+                let frame = Frame { kind: 15, id: 2 + index * 4, bytes: [1, 2], fin: true }
+                receive_stream(mut c, mut s, frame)?
+                receive_stream(mut c, mut s, frame)?
+                assert retired(c, frame.id)
+                assert c.streams.len() == 1 && c.retired.len() <= 65
+                assert c.finals.len() <= RECENT_FINALS
+            }
+        }
+        assert c.events.len() == (if group == 0 { 129 } else { 128 })
+        assert c.retired.len() == 1 && !retired(c, 2)
+        c.events.clear()
+        c.event_bytes = 0
+    }
+    assert c.advertised[2] == LOCAL_STREAMS + 4096
+    assert c.advertised[0] == LOCAL_STREAMS
+    assert c.finals.len() == RECENT_FINALS
+    assert c.consumed == 8193 && c.received == 8193
+    let last = 2 + 4 * 4096u64
+    assert (try receive_stream(mut c, mut s, Frame { kind: 15, id: last, fin: true })) is .Err(.FinalSize)
+    assert (try receive_stream(mut c, mut s, Frame { kind: 4, id: last, offset: 3 })) is .Err(.FinalSize)
+    assert (try receive_stream(mut c, mut s, Frame { kind: 14, id: last, offset: 1, bytes: [7,8] })) is .Err(.FinalSize)
+    receive_stream(mut c, mut s, Frame { kind: 4, id: last, offset: 2 })?
+    // An old stream past the final-size cache cannot reopen or spend credit.
+    receive_stream(mut c, mut s, Frame { kind: 15, id: 6, bytes: [1,2], fin: true })?
+    assert c.events.is_empty() && c.received == 8193 && c.streams.len() == 1
+    receive_stream(mut c, mut s, Frame { kind: 15, id: 2, offset: 1, fin: true })?
+    assert c.streams.is_empty() && c.retired.len() == 1 && retired(c, 2)
+}
+
+test "both halves must reach terminal state before bidirectional stream credit is returned" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let c = Connection.connect(fixture(false), 0)?
+        defer c.destroy()
+        let s = Connection.accept(fixture(true), first_flight(mut c, 0)?, 0)?
+        defer s.destroy()
+        let start = settle(mut c, mut s, 1)?
+        for i in 0..400 {
+            let id = i * 4
+            let now = start + i * 2
+            c.send(id, [4], true)?
+            let _ = pump(mut c, mut s, now)?
+            let _ = pump(mut s, mut c, now)?
+            assert !retired(c.state.channels, id) && !retired(s.state.channels, id)
+            assert c.state.channels.streams.len() == 1 && s.state.channels.streams.len() == 1
+            s.send(id, [9], true)?
+            let _ = pump(mut s, mut c, now + 1)?
+            let _ = pump(mut c, mut s, now + 1)?
+            assert c.take_events().len() == 1 && s.take_events().len() == 1
+            assert retired(c.state.channels, id) && retired(s.state.channels, id)
+            assert c.state.channels.streams.is_empty() && s.state.channels.streams.is_empty()
+        }
+        assert c.limits().bidi_streams > 400
+        assert c.limits().uni_streams == LOCAL_STREAMS
+        assert (try c.send(0, [8], true)) is .Err(.Closed)
+        credit(mut c.state.channels, Frame { kind: 0x11, id: 0, offset: 77 })?
+        credit(mut c.state.channels, Frame { kind: 0x12, offset: 400 })?
+        assert c.limits().bidi_streams > 400
+    }
+}
+
+test "retransmitted final stream and partially reset stream keep state through ACK or cancellation" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let c = Connection.connect(fixture(false), 0)?
+        defer c.destroy()
+        let s = Connection.accept(fixture(true), first_flight(mut c, 0)?, 0)?
+        defer s.destroy()
+        let now = settle(mut c, mut s, 1)?
+        s.send(3, [1,2], true)?
+        let .Some(original) = s.transmit(now)? else { fail Error.Invalid }
+        assert s.state.channels.streams[0].references == 1
+        let .Some(probe) = s.transmit(now + 2000)? else { fail Error.Invalid }
+        assert s.state.channels.streams[0].references == 2
+        c.receive(probe, now + 2001)?
+        c.receive(original, now + 2002)?
+        let _ = pump(mut c, mut s, now + 2003)?
+        assert c.take_events().len() == 1
+        assert retired(c.state.channels, 3) && retired(s.state.channels, 3)
+        s.send(7, Vec.filled<u8>(4096, 2), false)?
+        s.reset(7, 33, 1024)?
+        let _ = settle(mut c, mut s, now + 2004)?
+        let output = c.take_events()
+        assert output.len() == 2
+        assert output[0].kind == .Stream && output[0].data.len() == 1024
+        assert output[1].kind == .Reset && output[1].final_size == 4096
+        assert retired(c.state.channels, 7) && retired(s.state.channels, 7)
+        assert c.state.channels.streams.is_empty() && s.state.channels.streams.is_empty()
+    }
+}

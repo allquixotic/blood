@@ -1,0 +1,209 @@
+namespace ulquic
+
+priv fn flight(number: u64, sent: u64, measured: bool = true, reliable: bool = false) -> Flight {
+    Flight { number, sent, measured, bytes: MTU, payload: Pending { data: [1], reliable } }
+}
+
+priv fn ack_only(pn: u64) -> Frame {
+    Frame { kind: 2, id: pn, ack: [Span { lo: pn, hi: pn }] }
+}
+
+test "pacing bounds a burst and permits one probe through a full window" {
+    let r = Recovery { window: 4 * INITIAL_WINDOW, smoothed: 100 }
+    refill(mut r, 0)
+    for _ in 0..10 {
+        assert permit(mut r)
+        r.tokens -= MTU * 1000
+    }
+    assert !permit(mut r) && r.paced == 1
+    refill(mut r, 1)
+    assert !permit(mut r)
+    refill(mut r, 2)
+    assert permit(mut r)
+    r.in_flight = r.window
+    refill(mut r, MAX_INT)
+    assert !permit(mut r) && r.blocked == 1
+    assert r.tokens == INITIAL_WINDOW * 1000
+    assert permit(mut r, true)
+}
+
+test "persistent loss collapses to two MTUs only past three base timeouts" {
+    for duration in [120u64, 121u64] {
+        // RTT 10 + 4 * variation 5 + peer ACK delay 10 = 40 ms.
+        let r = Recovery { smoothed: 10, minimum: 10, deviation: 5, in_flight: 3 * MTU }
+        let s = Space { largest_acked: .Some(9) }
+        s.outstanding.push(flight(2, 1, true, true))
+        s.outstanding.push(flight(3, 3))
+        s.outstanding.push(flight(4, 1 + duration))
+        losses(mut s, mut r, 200, 10)?
+        assert r.lost == 3 && r.in_flight == 0 && s.pending.len() == 1
+        assert r.threshold == INITIAL_WINDOW / 2
+        if duration > 120 {
+            assert r.window == MIN_WINDOW && r.minimum == MAX_INT && r.persistent == 1
+        } else {
+            assert r.window == INITIAL_WINDOW / 2 && r.minimum == 10 && r.persistent == 0
+        }
+    }
+}
+
+test "late ACKs, acknowledged gaps and pre-sample flights separate sustained loss runs" {
+    for kind in 0..4 {
+        let c = Channels { server: true, limits: Limits { ack_delay: 10 } }
+        let s = Space { next: 13, largest_acked: .Some(9) }
+        let r = Recovery { smoothed: 10, minimum: 10, deviation: 5, in_flight: 2 * MTU }
+        s.outstanding.push(flight(2, 1, kind != 2))
+        losses(mut s, mut r, 40, 10)?
+        if kind == 1 { acknowledge(mut c, mut s, mut r, ack_only(2), 50, 0)? }
+        let later = flight(if kind == 0 { 4 } else { 3 }, 123)
+        if kind == 0 { later.acked_before = 3 }
+        s.outstanding.push(move later)
+        losses(mut s, mut r, 200, 10)?
+        if kind == 3 { assert r.persistent == 1 && r.window == MIN_WINDOW }
+        else { assert r.persistent == 0 && r.window == INITIAL_WINDOW / 4 }
+    }
+}
+
+test "a pure ACK between lost flights separates them only if acknowledged" {
+    for kind in 0..5 {
+        let c = Channels { server: true, limits: Limits { ack_delay: 10 } }
+        let s = Space { next: 9 }
+        let r = Recovery { smoothed: 10, minimum: 10, deviation: 5, in_flight: 2 * MTU }
+        s.outstanding.push(flight(1, 1))
+        if kind == 3 {
+            s.outstanding.push(flight(3, 10))
+            r.in_flight += MTU
+        }
+        s.outstanding.push(flight(5, 123))
+        // The intervening number can be a pure ACK (absent in the
+        // outstanding list), an acknowledged data packet or unreceived.
+        let frame = ack_only(8)
+        if kind == 1 || kind == 3 { frame.ack.push(Span { lo: 3, hi: 3 }) }
+        if kind == 2 {
+            acknowledge(mut c, mut s, mut r, ack_only(3), 125, 0)?
+            assert s.run.is_some() && s.outstanding.len() == 1
+            assert s.outstanding[0].acked_before == 3
+        }
+        if kind == 4 { frame.ack.push(Span { lo: 0, hi: 0 }) }
+        acknowledge(mut c, mut s, mut r, frame, 180, 0)?
+        assert r.in_flight == 0 && r.lost == 2
+        if kind == 0 || kind == 4 {
+            assert r.persistent == 1 && r.minimum == MAX_INT && r.window == MIN_WINDOW
+        } else {
+            assert r.persistent == 0 && r.window > MIN_WINDOW
+        }
+    }
+}
+
+test "selective ACK ranges retain only unacknowledged flights and remember lower acknowledged numbers" {
+    let c = Channels { server: true }
+    let s = Space { next: 19 }
+    let r = Recovery { smoothed: 100, minimum: 100, deviation: 10, in_flight: 16 * MTU }
+    for pn in 0..16 { s.outstanding.push(flight(pn, pn)) }
+    let frame = Frame { kind: 2, id: 14, ack: [
+        Span { lo: 14, hi: 14 }, Span { lo: 9, hi: 11 }, Span { lo: 4, hi: 7 }, Span { lo: 1, hi: 2 }
+    ] }
+    acknowledge(mut c, mut s, mut r, frame, 18, 0)?
+    assert r.lost == 3 && r.in_flight == 3 * MTU && s.outstanding.len() == 3
+    assert s.outstanding[0].number == 12 && s.outstanding[0].acked_before == 11
+    assert s.outstanding[1].number == 13 && s.outstanding[1].acked_before == 11
+    assert s.outstanding[2].number == 15 && s.outstanding[2].acked_before == 14
+    acknowledge(mut c, mut s, mut r, ack_only(5), 19, 0)?
+    assert s.outstanding[0].acked_before == 11 && s.outstanding[2].acked_before == 14
+    acknowledge(mut c, mut s, mut r, ack_only(13), 20, 0)?
+    assert s.outstanding.len() == 2 && r.in_flight == 2 * MTU
+    assert s.outstanding[1].number == 15 && s.outstanding[1].acked_before == 14
+}
+
+test "native QUIC pure ACK delivery prevents spurious persistent congestion" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        for deliver in [false, true] {
+            let client = Connection.connect(fixture(false), 0)?
+            defer client.destroy()
+            let server = Connection.accept(fixture(true), first_flight(mut client, 0)?, 0)?
+            defer server.destroy()
+            let start = settle(mut client, mut server, 1)?
+            assert client.state.spaces[2].outstanding.is_empty()
+            // Use a measured clock profile. Each half of the interval is
+            // shorter than the threshold even after the final RTT sample.
+            client.state.recovery = Recovery { smoothed: 10, minimum: 10, deviation: 5 }
+            let base = 30 + client.limits().ack_delay
+            let step = std.num.max(1, base / 6)
+            let middle = client.state.spaces[2].next + 11
+            for i in 0..22 {
+                let now = start + i * step
+                if i == 11 {
+                    server.datagram([88], now + 100)?
+                    let .Some(incoming) = server.transmit(now)? else { fail Error.Invalid }
+                    client.receive(incoming, now)?
+                    assert client.state.spaces[2].ack && client.state.spaces[2].next == middle
+                    let .Some(response) = client.transmit(now)? else { fail Error.Invalid }
+                    assert client.state.spaces[2].outstanding.len() == 11
+                    if deliver { server.receive(response, now)? }
+                }
+                client.datagram([i.to_u8()], now + 100)?
+                assert client.transmit(now)?.is_some()
+            }
+            let now = start + 22 * step
+            client.datagram([99], now + 100)?
+            let .Some(received) = client.transmit(now)? else { fail Error.Invalid }
+            server.receive(received, now)?
+            let .Some(ack) = server.transmit(now)? else { fail Error.Invalid }
+            client.receive(ack, now + 10)?
+            assert client.losses() == 22
+            assert client.congestion().persistent == (if deliver { 0u64 } else { 1u64 })
+            if deliver { assert client.congestion().window > MIN_WINDOW }
+            else { assert client.congestion().window == MIN_WINDOW }
+            client.datagram([100], now + 100)?
+            assert client.transmit(now + 20)?.is_some()
+            assert client.state.spaces[2].outstanding[0].acked_before == middle + 12
+        }
+    }
+}
+
+test "small app-limited ACKs do not expand the window and credit is restored exactly" {
+    let c = Channels { server: true }
+    let s = Space { next: 17 }
+    let r = Recovery { in_flight: MTU }
+    s.outstanding.push(flight(1, 10))
+    acknowledge(mut c, mut s, mut r, ack_only(1), 20, 0)?
+    assert r.window == INITIAL_WINDOW && r.in_flight == 0
+    for i in 2..12 { s.outstanding.push(flight(i, 21)) }
+    r.in_flight = INITIAL_WINDOW
+    acknowledge(mut c, mut s, mut r, ack_only(2), 32, 0)?
+    assert r.window == INITIAL_WINDOW + MTU && r.in_flight == INITIAL_WINDOW - MTU
+    acknowledge(mut c, mut s, mut r, ack_only(2), 34, 0)?
+    assert r.window == INITIAL_WINDOW + MTU && r.in_flight == INITIAL_WINDOW - MTU
+}
+
+test "application backlog leaves control slots and preserves reliable bytes through loss" {
+    let c = Channels { server: false, limits: Limits { total: WINDOW, uni: STREAM_WINDOW, uni_streams: 4 } }
+    let s = Space { next: 8, largest_acked: .Some(7) }
+    let r = Recovery { in_flight: MTU }
+    s.outstanding.push(flight(2, 5, true, true))
+    for _ in 1..APPLICATION_FRAMES { queue(mut s, Pending { data: [1] })? }
+    assert (try write_stream(mut c, mut s, 2, [1], true)).is_err()
+    assert c.sent == 0
+    control(mut s, 0x10, [WINDOW])?
+    losses(mut s, mut r, 100, 25)?
+    assert r.lost == 1 && s.pending.len() == APPLICATION_FRAMES + 1
+    assert frame_count(s) < FRAME_LIMIT
+}
+
+test "a probe never revives discarded stream bytes after a reset" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let c = Connection.connect(fixture(false), 0)?
+        defer c.destroy()
+        let s = Connection.accept(fixture(true), first_flight(mut c, 0)?, 0)?
+        defer s.destroy()
+        let now = settle(mut c, mut s, 1)?
+        // Lose a stream fragment, then reset before its probe timer fires.
+        c.send(0, [7, 8, 9], false)?
+        assert c.transmit(now)?.is_some()
+        c.reset(0, 12, 0)?
+        let due = now + pto(c.state.recovery, c.limits().ack_delay)
+        assert pump(mut c, mut s, due)? > 0
+        let events = s.take_events()
+        assert events.len() == 1
+        assert events[0].kind == .Reset && events[0].code == 12 && events[0].final_size == 3
+    }
+}

@@ -1,0 +1,158 @@
+namespace ulquic
+
+@derive(Copy, Eq, Show)
+pub enum Level { Initial, Handshake, Application }
+
+priv struct Header {
+    level: Level
+    dst: Vec<u8>
+    src: Vec<u8> = []
+    token: Vec<u8> = []
+    offset: u64
+    end: u64
+    retry: bool = false
+}
+
+priv struct Plain {
+    number: u64
+    frames: Vec<u8>
+    phase: bool
+}
+
+// Only routing and length information can be read before authentication.
+// Long packets carry their own length. A short packet ends the UDP datagram.
+priv fn inspect(data: [u8], local_len: u64) -> Header fails { Error } {
+    if local_len > 20 || data.len() > 65535 { fail .Invalid }
+    let p: u64 = 0
+    let first = read_byte(data, mut p)?
+    if first & 0x40 == 0 { fail .Discard }
+    if first & 0x80 == 0 {
+        let dst = take(data, mut p, local_len)?
+        return Header { level: .Application, dst, offset: p, end: data.len() }
+    }
+    if data.len() < 7 { fail .Truncated }
+    if data[1] != 0 || data[2] != 0 || data[3] != 0 || data[4] != 1 { fail .Unsupported }
+    p = 5
+    let dst = byte_id(data, mut p)?
+    let src = byte_id(data, mut p)?
+    let kind = (first >> 4) & 3
+    if kind == 3 {
+        if data.len() <= p + 16 { fail .Discard }
+        return Header { level: .Initial, dst, src, retry: true,
+                        token: data[p..data.len() - 16].to_vec(), offset: p, end: data.len() }
+    }
+    // 0-RTT is deliberately disabled for game actions.
+    if kind == 1 { fail .Discard }
+    let token: Vec<u8> = if kind == 0 { varbytes(data, mut p)? } else { [] }
+    let length = get(data, mut p)?
+    if length < 20 || length > data.len() - p { fail .Truncated }
+    Header { level: if kind == 0 { .Initial } else { .Handshake },
+             dst, src, token, offset: p, end: p + length }
+}
+
+// RFC 9000 Appendix A.3, including wrap in either direction.
+priv fn number_from(expected: u64, low: u64, bytes: u64) -> u64 fails { Error } {
+    if bytes == 0 || bytes > 4 || expected > MAX_INT { fail .Invalid }
+    let window = 1u64 << (bytes * 8)
+    if low >= window { fail .Invalid }
+    let candidate = expected - (expected % window) + low
+    if candidate + window / 2 <= expected && candidate <= MAX_INT - window {
+        return candidate + window
+    }
+    if candidate > expected + window / 2 && candidate >= window { return candidate - window }
+    candidate
+}
+
+priv struct Unmasked {
+    number: u64
+    ad: Vec<u8>
+    phase: bool
+}
+
+priv fn unmask(k: Keys, data: [u8], h: Header, expected: u64) -> Unmasked needs { Aws } fails { Error } {
+    if h.retry || h.end > data.len() || h.offset >= h.end || h.end - h.offset < 20 { fail .Discard }
+    let mask = header_mask(k, data[h.offset + 4..h.offset + 20])?
+    let short = h.level == .Application
+    let first = data[0] ^ (mask[0] & (if short { 31 } else { 15 }))
+    let n = (first & 3).to_u64() + 1
+    let ad = data[0..h.offset + n].to_vec()
+    ad[0] = first
+    let low: u64 = 0
+    for i in 0..n {
+        ad[h.offset + i] = ad[h.offset + i] ^ mask[i + 1]
+        low = (low << 8) | ad[h.offset + i].to_u64()
+    }
+    let number = number_from(expected, low, n)?
+    Unmasked { number, ad: move ad, phase: short && first & 4 != 0 }
+}
+
+priv fn authenticate(k: Keys, data: [u8], h: Header, header: Unmasked) -> Plain needs { Aws } fails { Error } {
+    let frames = crypt_payload(k, false, header.number, header.ad, data[header.ad.len()..h.end])?
+    // Check reserved bits only after successful authentication.
+    let reserved: u8 = if h.level == .Application { 0x18 } else { 0x0c }
+    if header.ad[0] & reserved != 0 || frames.is_empty() { fail .Protocol }
+    Plain { number: header.number, frames, phase: header.phase }
+}
+
+priv fn open_packet(k: Keys, data: [u8], h: Header, expected: u64) -> Plain needs { Aws } fails { Error } {
+    authenticate(k, data, h, unmask(k, data, h, expected)?)?
+}
+
+priv struct SendHeader {
+    level: Level
+    dst: Vec<u8>
+    src: Vec<u8> = []
+    token: Vec<u8> = []
+    number: u64
+    pn_len: u64 = 4
+    phase: bool = false
+}
+
+// None means that the packet does not fit the current address-validation
+// allowance. Preflight the complete wire length before packet protection.
+priv fn seal_packet(k: Keys, h: SendHeader, frames: [u8], minimum: u64, allowance: u64 = MAX_INT)
+    -> Option<Vec<u8>> needs { Aws } fails { Error } {
+    let n = h.pn_len
+    if n < 1 || n > 4 || h.dst.len() > 20 || h.src.len() > 20 || h.number > MAX_INT ||
+       frames.is_empty() || frames.len() > 65535 || minimum > 65535 || h.token.len() > 4096 { fail .Invalid }
+    if minimum > allowance { return .None }
+    let prefix = std.bytes.Bytes.with_capacity(48)
+    let flags: u8 = match h.level { .Initial => 0xc0, .Handshake => 0xe0, .Application => if h.phase { 0x44 } else { 0x40 } }
+    prefix.push_byte(flags | (n - 1).to_u8())
+    let long = h.level != .Application
+    if long {
+        prefix.push_u32_be(VERSION)
+        prefix.push_byte(h.dst.len().to_u8())
+    }
+    prefix.push_bytes(h.dst)
+    if long {
+        prefix.push_byte(h.src.len().to_u8())
+        prefix.push_bytes(h.src)
+        if h.level == .Initial {
+            put(mut prefix, h.token.len())?
+            prefix.push_bytes(h.token)
+        }
+    }
+    let len = std.num.max(4 - n, frames.len())
+    // Solve for the length field before padding, including its own size.
+    let base = prefix.len() + n + 16
+    if minimum > base + len {
+        let remaining = minimum - base
+        let field: u64 = if long { width(remaining + n + 16) } else { 0 }
+        if remaining > field { len = std.num.max(len, remaining - field) }
+        if long && base + len + width(len + n + 16) < minimum { len += 1 }
+    }
+    if long { put(mut prefix, n + len + 16)? }
+    let off = prefix.len()
+    if off + n + len + 16 > allowance { return .None }
+    for i in 0..n { prefix.push_byte(((h.number >> (8 * (n - 1 - i))) & 255).to_u8()) }
+    let body = std.bytes.Bytes.with_capacity(len)
+    body.push_bytes(frames)
+    body.resize(len, 0)
+    let ciphertext = crypt_payload(k, true, h.number, prefix.view_of(), body.view_of())?
+    let mask = header_mask(k, ciphertext.view_of()[4 - n..20 - n])?
+    prefix.set(0, prefix.byte(0) ^ (mask[0] & (if long { 15 } else { 31 })))
+    for i in 0..n { prefix.set(off + i, prefix.byte(off + i) ^ mask[i + 1]) }
+    prefix.push_bytes(ciphertext)
+    .Some(std.bytes.Bytes.into_vec(move prefix))
+}

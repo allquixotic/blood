@@ -1,0 +1,36 @@
+namespace nativepeer
+
+// Second uni stream, independent of the completed bulk and bidi exchanges.
+// A conforming peer can deliver the reset or datagram first.
+priv struct Edge {
+    length: u64 = 0
+    keep: bool = false
+    received: bool = false
+    reset: bool = false
+    echoed: bool = false
+    prefix: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent_at: u64 = 0
+}
+
+priv fn edge_step(mut x: Exchange, mut s: webtransport.Session, now: u64) fails { webtransport.Error } {
+    if x.edge.length == 0 || !ordinary(x) || x.edge.echoed { return }
+    if x.server {
+        if !x.edge.received || !x.edge.reset { return }
+        let expected = if x.edge.keep { "keep" } else { "" }
+        if (x.edge.prefix.to_str() ?? "invalid") != expected { fail .Protocol }
+        s.datagram(Vec.filled<u8>(x.edge.length, 122))?
+        x.edge.echoed = true
+    } else if x.edge.sent_at == 0 {
+        let id = s.open_stream(true)?
+        s.send(id, "keep", false)?
+        s.reset(id, 77, 4)?
+        // The app must not have to guess where QUIC will fragment.
+        if x.edge.length > s.datagram_limit() { fail .DatagramTooLarge }
+        let oversized = try s.datagram(Vec.filled<u8>(s.datagram_limit() + 1, 122))
+        if !(oversized is .Err(.DatagramTooLarge)) { fail .Protocol }
+        s.datagram(Vec.filled<u8>(x.edge.length, 122))?
+        x.edge.sent_at = now
+    } else if x.edge.received {
+        x.edge.echoed = true
+    }
+}

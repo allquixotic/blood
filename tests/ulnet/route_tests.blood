@@ -1,0 +1,23 @@
+namespace ulnet
+
+test "only explicit reachability errors permit fallback and route labels carry no credentials" {
+    for code in [std.os.ENETUNREACH, std.os.EHOSTUNREACH, std.os.ECONNREFUSED, std.os.ETIMEDOUT] {
+        assert unreachable(std.sys.io_of(code, "/local"))
+    }
+    for code in [std.os.EACCES, std.os.EINVAL, std.os.EBADF, std.os.EAGAIN] {
+        assert !unreachable(std.sys.io_of(code, "/local"))
+    }
+    assert Route.H3.log() == "path=h3 reason=quic-established"
+    assert Route.UdpSilent.log() == "path=h2 reason=udp-no-response"
+    assert Route.UdpUnreachable.log() == "path=h2 reason=udp-unreachable"
+}
+
+test "pending reports unconsumed reliable bytes even when the record carries only FIN" {
+    let session = webtransport.Session.new(webtransport.Config { authority: "localhost", h3: false })?
+    let b = Binding { session: move session }
+    assert !b.pending() && b.dropped() == 0
+    b.backlog.push_back(Batch { wire: webtransport.Wire { id: 0, fin: true }, deadline: 100 })
+    assert b.pending()
+    let _ = b.backlog.pop_front()
+    assert !b.pending()
+}

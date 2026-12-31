@@ -1,0 +1,26 @@
+namespace ulquic
+
+/// RFC 9000 section 15. Our endpoint negotiates QUIC v1 only.
+pub const VERSION: u32 = 1
+
+/// RFC 9000 sections 5.2.2 and 17.2.1. Call on a listener before accept,
+/// only for an unknown connection. Reply at most once, without allocating
+/// connection state. The caller controls rate limits and socket ownership.
+pub fn version_reply(first: [u8]) -> Option<Vec<u8>> needs { Aws } fails { Error } {
+    if first.len() < MTU || first.len() > 65535 || first[0] & 0x80 == 0 { return .None }
+    // Version zero is itself a negotiation packet. Never answer one.
+    if first[1] == 0 && first[2] == 0 && first[3] == 0 && first[4] <= 1 { return .None }
+    // The invariant length fields are octets, even for versions with IDs
+    // longer than 20 bytes. Both fit within the minimum 1200-byte datagram.
+    let source = 6 + first[5].to_u64()
+    let end = source + 1 + first[source].to_u64()
+    let flags: Vec<u8> = [0]
+    if Aws.random(mut flags) != 1 { fail .Crypto }
+    let out = std.bytes.Bytes.with_capacity(end + 4)
+    out.push_byte(0xc0 | (flags[0] & 0x3f))
+    out.push_u32_be(0)
+    out.push_bytes(first[source..end])
+    out.push_bytes(first[5..source])
+    out.push_u32_be(VERSION)
+    .Some(out.into_vec())
+}

@@ -1,0 +1,113 @@
+namespace ulquic
+
+// One full-size Initial works on both IP families without path MTU discovery.
+pub const MTU: u64 = 1200
+priv const WINDOW: u64 = 1048576
+priv const STREAM_WINDOW: u64 = 262144
+priv const LOCAL_STREAMS: u64 = 256
+priv const MAX_IDLE: u64 = 30000
+priv const RESET_AT: u64 = 0x1d
+
+@derive(Eq, Show)
+pub struct Limits {
+    pub idle_ms: u64 = 0
+    pub udp: u64 = 65527
+    pub total: u64 = 0
+    pub bidi_local: u64 = 0
+    pub bidi_remote: u64 = 0
+    pub uni: u64 = 0
+    pub bidi_streams: u64 = 0
+    pub uni_streams: u64 = 0
+    pub delay_exponent: u64 = 3
+    pub ack_delay: u64 = 25
+    pub active_cids: u64 = 2
+    pub datagram: u64 = 0
+    pub reset_at: bool = false
+}
+
+priv fn param_bytes(mut b: std.bytes.Bytes, id: u64, value: [u8]) fails { Error } {
+    put(mut b, id)?
+    put(mut b, value.len())?
+    b.push_bytes(value)
+}
+
+priv fn param(mut b: std.bytes.Bytes, id: u64, value: u64) fails { Error } {
+    put(mut b, id)?
+    put(mut b, width(value))?
+    put(mut b, value)?
+}
+
+priv fn parameters(server: bool, src: [u8], original: [u8]) -> Vec<u8> fails { Error } {
+    if src.len() > 20 || original.len() > 20 { fail .Invalid }
+    let b = std.bytes.Bytes.new()
+    if server { param_bytes(mut b, 0, original)? }
+    param(mut b, 1, MAX_IDLE)?
+    param(mut b, 3, 65527)?
+    param(mut b, 4, WINDOW)?
+    for id in 5..8 { param(mut b, id, STREAM_WINDOW)? }
+    param(mut b, 8, LOCAL_STREAMS)?
+    param(mut b, 9, LOCAL_STREAMS)?
+    param(mut b, 11, 10)?
+    param_bytes(mut b, 12, [])?
+    param(mut b, 14, 4)?
+    param_bytes(mut b, 15, src)?
+    param_bytes(mut b, RESET_AT, [])?
+    param(mut b, 0x20, MTU)?
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// Validate the authenticated parameters against the actual CIDs from the wire.
+// Unknown parameters are skipped by length. Even unknown IDs must be unique.
+priv fn read_parameters(data: [u8], server: bool, peer: [u8], original: [u8], retry_id: Option<Vec<u8>>) -> Limits fails { Error } {
+    if data.len() > 4096 { fail .Parameter }
+    let seen: Vec<u64> = []
+    let l = Limits {}
+    let p: u64 = 0
+    while p < data.len() {
+        let id = get(data, mut p)?
+        let len = get(data, mut p)?
+        let at = advance(data, mut p, len)?
+        if seen.len() >= 128 || seen.contains(id) { fail .Parameter }
+        seen.push(id)
+        if server && (id == 0 || id == 2 || id == 13 || id == 16) { fail .Parameter }
+        if id == 0 || id == 15 || id == 16 {
+            if len > 20 { fail .Parameter }
+            let bytes = data[at..p].to_vec()
+            if id == 15 && bytes != peer.to_vec() { fail .Parameter }
+            if id == 0 && bytes != original.to_vec() { fail .Parameter }
+            if id == 16 {
+                let .Some(expected) = retry_id else { fail .Parameter }
+                if bytes != expected { fail .Parameter }
+            }
+        } else if id == 2 {
+            if len != 16 { fail .Parameter }
+        } else if id == 13 {
+            if len < 42 || len > 61 || data[at + 24].to_u64() + 41 != len { fail .Parameter }
+        } else if id == RESET_AT || id == 12 {
+            if len != 0 { fail .Parameter }
+            if id == RESET_AT { l.reset_at = true }
+        } else if id == 1 || (id >= 3 && id <= 11) || id == 14 || id == 0x20 {
+            let pos = at
+            let value = get(data, mut pos)?
+            if pos != p { fail .Parameter }
+            match id {
+                1 => l.idle_ms = value,
+                3 => l.udp = value,
+                4 => l.total = value,
+                5 => l.bidi_local = value,
+                6 => l.bidi_remote = value,
+                7 => l.uni = value,
+                8 => l.bidi_streams = value,
+                9 => l.uni_streams = value,
+                10 => l.delay_exponent = value,
+                11 => l.ack_delay = value,
+                14 => l.active_cids = value,
+                _ => l.datagram = value,
+            }
+        }
+    }
+    if !seen.contains(15) || (!server && !seen.contains(0)) || seen.contains(16) != retry_id.is_some() ||
+       l.udp < 1200 || l.delay_exponent > 20 || l.ack_delay >= 16384 || l.active_cids < 2 ||
+       l.bidi_streams > (1u64 << 60) || l.uni_streams > (1u64 << 60) { fail .Parameter }
+    l
+}

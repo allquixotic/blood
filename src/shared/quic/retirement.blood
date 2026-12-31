@@ -1,0 +1,93 @@
+namespace ulquic
+
+// QUIC stream numbers advance by four within each initiator/direction class.
+// A long-lived control stream can remain open while millions of higher IDs
+// complete. Keep disjoint closed ranges around the remaining holes.
+priv const MAX_STREAM_COUNT: u64 = 1u64 << 60u64
+priv const RECENT_FINALS: u64 = LOCAL_STREAMS * 2
+
+@derive(Copy)
+priv struct ClosedRange { first: u64, last: u64 }
+@derive(Copy)
+priv struct FinalSize { id: u64, size: u64 }
+
+priv fn retired(c: Channels, id: u64) -> bool {
+    for range in c.retired {
+        if range.first % 4 == id % 4 && id >= range.first && id <= range.last { return true }
+    }
+    false
+}
+
+priv fn remember_closed(mut c: Channels, id: u64) fails { Error } {
+    let range = ClosedRange { first: id, last: id }
+    let i: u64 = 0
+    while i < c.retired.len() {
+        let old = c.retired[i]
+        if old.last + 4 == range.first || range.last + 4 == old.first {
+            range.first = std.num.min(range.first, old.first)
+            range.last = std.num.max(range.last, old.last)
+            let _ = c.retired.swap_remove(i) catch { _ => fail .Invalid }
+        } else { i += 1 }
+    }
+    // The sliding ID ceilings bound holes, including skipped stream IDs.
+    if c.retired.len() >= 4 * (LOCAL_STREAMS + 1) { fail .Limit }
+    c.retired.push(range)
+}
+
+// RFC 9000 §4.5 permits releasing final-size state after closure. Continue
+// checking recent delayed retransmissions while ignoring older closed IDs.
+priv fn check_closed(c: Channels, f: Frame) fails { Error } {
+    if f.id & 2 != 0 && local_id(c.server, f.id) { fail .Protocol }
+    let end = f.offset + f.bytes.len()
+    let final = f.fin || f.kind == 4 || f.kind == 0x24
+    for i in 0..c.finals.len() {
+        let .Some(item) = c.finals.get(i) else { fail .Invalid }
+        if item.id != f.id { continue }
+        if end > item.size || (final && end != item.size) { fail .FinalSize }
+        return
+    }
+}
+
+priv fn retire_if_done(mut c: Channels, mut space: Space, index: u64) fails { Error } {
+    let id = c.streams[index].id
+    let local = local_id(c.server, id)
+    let uni = id & 2 != 0
+    if (!uni || !local) && !c.streams[index].rx.delivered { return }
+    if (!uni || local) && (!c.streams[index].ended || c.streams[index].references != 0) { return }
+    if c.streams[index].rx.final_size is .Some(size) {
+        if c.finals.len() >= RECENT_FINALS { let _ = c.finals.pop_front() }
+        c.finals.push_back(FinalSize { id, size })
+    }
+    let _ = c.streams.swap_remove(index) catch { _ => fail .Invalid }
+    remember_closed(mut c, id)?
+    let slot = id & 3
+    c.ceilings[slot] = std.num.min(MAX_STREAM_COUNT, c.ceilings[slot] + 1)
+    if local { return }
+    // Advertise absolute limits in reliable control frames before the
+    // original grant is exhausted. Old, reordered limits never reduce credit.
+    if c.ceilings[slot] - c.advertised[slot] >= LOCAL_STREAMS / 2 ||
+       (c.ceilings[slot] == MAX_STREAM_COUNT && c.advertised[slot] < MAX_STREAM_COUNT) {
+        control(mut space, if uni { 0x13 } else { 0x12 }, [c.ceilings[slot]])?
+        c.advertised[slot] = c.ceilings[slot]
+    }
+}
+
+// Count queued and outstanding copies. Moving a lost packet back to its
+// retransmission queue preserves the reference. A new PTO copy owns one too.
+priv fn retain_probe(mut c: Channels, id: u64) fails { Error } {
+    for i in 0..c.streams.len() {
+        if c.streams[i].id == id { c.streams[i].references += 1; return }
+    }
+    fail .Invalid
+}
+
+priv fn release_frame(mut c: Channels, mut space: Space, id: u64) fails { Error } {
+    for i in 0..c.streams.len() {
+        if c.streams[i].id != id { continue }
+        if c.streams[i].references == 0 { fail .Invalid }
+        c.streams[i].references -= 1
+        retire_if_done(mut c, mut space, i)?
+        return
+    }
+    fail .Invalid
+}

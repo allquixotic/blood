@@ -1,0 +1,107 @@
+namespace ulquic
+
+test "RFC 9001 A.5 next application secret and stable header key" {
+    provide { Aws } {
+        let secret = std.enc.hex_decode_vec("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")?
+        let current = packet_keys(secret, .ChaCha)?
+        defer clear_keys(mut current)
+        current.future = expand_label(secret, "quic ku", 32)?
+        assert std.enc.hex_str(current.future) == "1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9"
+        let next = advance_key(current)?
+        assert next.hp == current.hp && next.iv != current.iv && next.key != current.key
+        assert next.future.len() == 32
+        clear_keys(mut next)
+        assert next.future.is_empty() && next.hp.is_empty() && next.key.is_empty() && next.iv.is_empty()
+    }
+}
+
+test "a reordered previous-phase packet completes a reliable record then old keys expire" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let c = Connection.connect(fixture(false), 0)?
+        defer c.destroy()
+        assert !can_update(c.state)
+        let s = Connection.accept(fixture(true), first_flight(mut c, 0)?, 0)?
+        defer s.destroy()
+        let now = settle(mut c, mut s, 1)?
+        assert can_update(c.state) && can_update(s.state)
+        c.send(0, [1], false)?
+        let .Some(first) = c.transmit(now)? else { fail Error.Invalid }
+        c.state.spaces[2].protected = UPDATE_AFTER
+        c.send(0, [2], true)?
+        let .Some(second) = c.transmit(now + 1)? else { fail Error.Invalid }
+        assert c.key_updates() == 1 && c.state.epoch.previous.is_some()
+        assert c.state.epoch.discard_at.is_none() && c.state.epoch.phase
+        assert !can_update(c.state)
+        s.receive(second, now + 2)?
+        assert s.key_updates() == 1 && s.state.epoch.previous.is_some()
+        assert s.take_events().is_empty()
+        s.receive(first, now + 3)?
+        let out = s.take_events()
+        assert out.len() == 1 && out[0].fin && out[0].data == [1,2]
+        let _ = pump(mut s, mut c, now + 4)?
+        assert c.state.epoch.acknowledged.is_some() && !can_update(c.state)
+        assert s.state.epoch.sent_ack
+        let .Some(when) = s.state.epoch.discard_at else { fail Error.Invalid }
+        let dropped = s.dropped()
+        let discarded = s.discarded_packets()
+        s.receive(first, when)?
+        assert s.discarded_packets() == discarded + 1
+        assert s.state.epoch.previous.is_none() && s.dropped() == dropped + 1
+        assert s.take_events().is_empty() && s.key_updates() == 1
+        let later = std.num.max(when, now + 4 + retention(c.state))
+        c.state.spaces[2].protected = UPDATE_AFTER
+        c.send(4, [3], true)?
+        let _ = pump(mut c, mut s, later)?
+        let _ = pump(mut s, mut c, later + 1)?
+        assert s.take_events().len() == 1
+        assert c.key_updates() == 2 && s.key_updates() == 2
+        assert !c.state.epoch.phase && !s.state.epoch.phase
+    }
+}
+
+test "simultaneous updates protect both directions and unauthenticated input cannot change phase" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let c = Connection.connect(fixture(false), 0)?
+        defer c.destroy()
+        let s = Connection.accept(fixture(true), first_flight(mut c, 0)?, 0)?
+        defer s.destroy()
+        let now = settle(mut c, mut s, 1)?
+        c.state.spaces[2].protected = UPDATE_AFTER
+        s.state.spaces[2].protected = UPDATE_AFTER
+        c.datagram([7], now + 200)?
+        s.datagram([9], now + 200)?
+        let .Some(a) = c.transmit(now)? else { fail Error.Invalid }
+        let .Some(b) = s.transmit(now)? else { fail Error.Invalid }
+        assert c.key_updates() == 1 && s.key_updates() == 1
+        let damaged = a.clone()
+        let last = damaged.len() - 1
+        damaged[last] = damaged[last] ^ 1
+        s.receive(damaged, now + 1)?
+        assert s.state.epoch.read_first.is_none() && s.take_events().is_empty()
+        assert s.key_updates() == 1 && s.state.epoch.discard_at.is_none()
+        c.receive(b, now + 1)?
+        s.receive(a, now + 1)?
+        assert c.take_events()[0].data == [9] && s.take_events()[0].data == [7]
+        let _ = settle(mut c, mut s, now + 2)?
+        assert s.state.epoch.acknowledged.is_some() && c.state.epoch.acknowledged.is_some()
+        assert c.key_updates() == 1 && s.key_updates() == 1
+    }
+}
+
+test "packet protection budget cannot be exceeded without confirmed key progress" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let c = Connection.connect(fixture(false), 0)?
+        defer c.destroy()
+        let s = Connection.accept(fixture(true), first_flight(mut c, 0)?, 0)?
+        defer s.destroy()
+        let now = settle(mut c, mut s, 1)?
+        c.state.spaces[2].protected = UPDATE_AFTER
+        c.datagram([5], now + 300)?
+        assert c.transmit(now)?.is_some()
+        assert c.key_updates() == 1 && !can_update(c.state)
+        c.state.spaces[2].protected = PROTECTION_BUDGET
+        c.datagram([6], now + 300)?
+        assert (try c.transmit(now + 1)) is .Err(.Limit)
+        assert c.closed()
+    }
+}

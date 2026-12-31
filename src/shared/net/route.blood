@@ -1,0 +1,38 @@
+namespace ulnet
+
+@derive(Copy, Eq, Show)
+pub enum Route { H3, UdpSilent, UdpUnreachable }
+
+pub fn Route.log(path: Route) -> str {
+    match path {
+        .H3 => "path=h3 reason=quic-established",
+        .UdpSilent => "path=h2 reason=udp-no-response",
+        .UdpUnreachable => "path=h2 reason=udp-unreachable",
+    }
+}
+
+pub fn unreachable(e: std.sys.IoError) -> bool {
+    for code in [std.os.ENETUNREACH, std.os.EHOSTUNREACH, std.os.ECONNREFUSED, std.os.ETIMEDOUT] {
+        if e.kind == std.sys.io_of(code, "").kind { return true }
+    }
+    false
+}
+
+/// Only a silent or unreachable UDP endpoint permits trying fresh TLS over
+/// TCP. There is no account, game lease or CONNECT request at this stage.
+/// Authentication, ALPN, HTTP and post-response failures always propagate.
+pub fn negotiate(mut c: ulquic.Connection, fd: std.os.Fd, addr: std.sys.SocketAddr, deadline: u64) -> Route
+    needs { ulquic.Aws, ulquic.TlsAbi, std.sys.Net, std.sys.Clock, std.sys.Poll }
+    fails { std.sys.IoError, ulquic.Error } {
+    if c.ready() || deadline <= millis() { fail ulquic.Error.Invalid }
+    handshake_udp(mut c, fd, addr, deadline) catch {
+        ulquic.Error.Timeout if !c.peer_responded() => return .UdpSilent,
+        std.sys.IoError { kind, path } => {
+            let e = std.sys.IoError { kind, path }
+            if !c.peer_responded() && unreachable(e) { return .UdpUnreachable }
+            fail e
+        },
+        _ => ?
+    }
+    .H3
+}

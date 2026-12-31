@@ -1,0 +1,5 @@
+Package {
+    name: "wtpeer"
+    caps: [.Env, .Stdio]
+    deps: [Dep { name: "webtransport" }]
+}

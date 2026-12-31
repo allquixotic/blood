@@ -1,0 +1,95 @@
+namespace ulquic
+
+// Keep only bytes above the first hole. Gaps never allocate bytes. A
+// per-stream fragment budget bounds the cost of heavily reordered input.
+priv struct Fragment {
+    start: u64
+    data: Vec<u8>
+}
+
+priv struct Reassembly {
+    offset: u64 = 0
+    highest: u64 = 0
+    final_size: Option<u64> = .None
+    keep: u64 = 0
+    reset_code: Option<u64> = .None
+    delivered: bool = false
+    parts: Vec<Fragment> = []
+}
+
+priv fn set_final(mut r: Reassembly, n: u64) fails { Error } {
+    if n < r.highest { fail .FinalSize }
+    if r.final_size is .Some(old) { if old != n { fail .FinalSize } }
+    r.final_size = .Some(n)
+    r.highest = n
+}
+
+priv fn reset_reader(mut r: Reassembly, size: u64, keep: u64, code: u64) fails { Error } {
+    if keep > size { fail .Protocol }
+    set_final(mut r, size)?
+    if r.reset_code.is_none() || keep < r.keep {
+        r.keep = keep
+        r.reset_code = .Some(code)
+    }
+}
+
+priv fn complete(r: Reassembly) -> bool {
+    if r.reset_code.is_some() { return r.offset >= r.keep }
+    r.final_size == .Some(r.offset)
+}
+
+// Merge an incoming interval with adjacent fragments. Compare overlapping
+// buffered bytes before discarding duplicates. Delivered bytes never replay.
+priv fn push_data(mut r: Reassembly, offset: u64, data: [u8], fin: bool, limit: u64) -> Vec<u8> fails { Error } {
+    if offset > MAX_INT || data.len() > MAX_INT - offset { fail .Protocol }
+    let end = offset + data.len()
+    if end > limit { fail .FlowControl }
+    if r.final_size is .Some(size) { if end > size { fail .FinalSize } }
+    if fin { set_final(mut r, end)? }
+    r.highest = std.num.max(end, r.highest)
+    let stop = if r.reset_code.is_some() { std.num.min(end, r.keep) } else { end }
+    let start = std.num.max(offset, r.offset)
+    if start >= stop || r.delivered { return [] }
+    if start == r.offset && r.parts.is_empty() {
+        r.offset = stop
+        return data[start - offset..stop - offset].to_vec()
+    }
+    let index: u64 = 0
+    while index < r.parts.len() && r.parts[index].start + r.parts[index].data.len() < start { index += 1 }
+    let left = start
+    let right = stop
+    let last = index
+    while last < r.parts.len() && r.parts[last].start <= right {
+        let a = r.parts[last].start
+        let z = a + r.parts[last].data.len()
+        left = std.num.min(left, a)
+        right = std.num.max(right, z)
+        let from = std.num.max(start, a)
+        let to = std.num.min(stop, z)
+        if from < to {
+            for i in from..to {
+                if data[i-offset] != r.parts[last].data[i-a] { fail .Protocol }
+            }
+        }
+        last += 1
+    }
+    if last == index && r.parts.len() >= 256 { fail .Limit }
+    if right - left > STREAM_WINDOW + MTU { fail .Limit }
+    let merged = std.bytes.Bytes.zeroed(right - left)
+    merged.copy_from_slice(start - left, data, start - offset, stop - start)
+    for _ in index..last {
+        let .Some(old) = r.parts.try_remove(index) else { fail .Invalid }
+        merged.copy_from_slice(old.start - left, old.data, 0, old.data.len())
+    }
+    if left == r.offset {
+        if r.reset_code.is_some() && right > r.keep {
+            right = r.keep
+            merged.resize(right - left, 0)
+        }
+        r.offset = right
+        return std.bytes.Bytes.into_vec(move merged)
+    }
+    let piece = Fragment { start: left, data: std.bytes.Bytes.into_vec(move merged) }
+    r.parts.insert(index, move piece) catch { NotFound => fail .Invalid }
+    []
+}

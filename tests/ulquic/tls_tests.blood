@@ -1,0 +1,116 @@
+namespace ulquic
+
+priv fn fixture(server: bool) -> Identity needs { std.sys.Env } {
+    let base = std.sys.Env.var("UL_TEST_PKI") ?? ""
+    Identity { server, chain: "$base/leaf.crt", key_file: "$base/leaf.key", trust: "$base/ca.crt", name: "localhost" }
+}
+
+priv fn tcp_handshake(mut client: Tls, mut server: Tls) needs { TlsAbi } fails { Error } {
+    let empty = client.receive([])?
+    assert empty.is_empty()
+    for _ in 0..8 {
+        let first = client.take_output()?
+        let middle = first.len() / 2
+        assert server.receive(first.view_of()[0..middle])?.is_empty()
+        assert server.receive(first.view_of()[middle..first.len()])?.is_empty()
+        let reply = server.take_output()?
+        assert client.receive(reply)?.is_empty()
+        if client.ready() && server.ready() { return }
+    }
+    fail Error.Tls
+}
+
+test "TLS 1.3 and h2 check DNS, trust root and shutdown across fragmented input" {
+    provide { std.sys.Host, TlsAbi } {
+        let client = Tls.new(fixture(false), false, [])?
+        defer client.destroy()
+        let server = Tls.new(fixture(true), false, [])?
+        defer server.destroy()
+        tcp_handshake(mut client, mut server)?
+        let payload: Vec<u8> = Vec.filled(40000, 65)
+        client.send(payload)?
+        let record = client.take_output()?
+        assert record.len() > payload.len()
+        let clear = std.bytes.Bytes.new()
+        let pos: u64 = 0
+        while pos < record.len() {
+            let end = std.num.min(pos + 319, record.len())
+            let part = server.receive(record.view_of()[pos..end])?
+            clear.push_bytes(part)
+            pos = end
+        }
+        assert std.bytes.Bytes.into_vec(move clear) == payload
+        server.finish()?
+        let last = client.receive(server.take_output()?)?
+        assert last.is_empty() && !client.ready()
+    }
+}
+
+test "TLS returns the final record with close_notify and accepts exactly one shutdown response" {
+    provide { std.sys.Host, TlsAbi } {
+        let client = Tls.new(fixture(false), false, [])?
+        defer client.destroy()
+        let server = Tls.new(fixture(true), false, [])?
+        defer server.destroy()
+        tcp_handshake(mut client, mut server)?
+        assert server.can_send() && client.can_send() && !server.peer_finished()
+        server.send(b"last record")?
+        server.finish()?
+        assert !server.can_send() && !server.peer_finished()
+        assert (try server.send(b"too late")) is .Err(.Invalid)
+        let final = server.take_output()?
+        assert client.receive(final)?.to_str()? == "last record"
+        assert client.peer_finished() && !client.can_send()
+        client.finish()?
+        let reply = client.take_output()?
+        assert !reply.is_empty() && server.receive(reply)?.is_empty()
+        assert server.peer_finished()
+        client.finish()?
+        assert client.take_output()?.is_empty()
+    }
+}
+
+test "Wrong trust root and wrong host both fail closed as certificate errors" {
+    provide { std.sys.Host, TlsAbi } {
+        for mode in 0..2 {
+            let id = fixture(false)
+            if mode == 0 { id.name = "other.invalid" }
+            else { id.trust = id.trust.replace("ca.crt", "other.crt") }
+            let client = Tls.new(id, false, [])?
+            defer client.destroy()
+            let server = Tls.new(fixture(true), false, [])?
+            defer server.destroy()
+            let result = try tcp_handshake(mut client, mut server)
+            assert result is .Err(.Certificate)
+            assert !client.ready() && !server.ready()
+        }
+    }
+}
+
+test "QUIC handshake exchanges parameters and installs matching traffic keys" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let a: Vec<u8> = [1,1,4,0x1d,0]
+        let b: Vec<u8> = [1,1,5,0x1d,0]
+        let client = Tls.new(fixture(false), true, a)?
+        defer client.destroy()
+        let server = Tls.new(fixture(true), true, b)?
+        defer server.destroy()
+        feed_crypto(mut client, .Initial, [])?
+        let hello = take_flight(client, .Initial)?
+        assert hello.len() > 100
+        feed_crypto(mut server, .Initial, hello)?
+        feed_crypto(mut client, .Initial, take_flight(server, .Initial)?)?
+        let .Some(s) = take_keys(server, .Handshake, true)? else { fail Error.Tls }
+        let .Some(c) = take_keys(client, .Handshake, false)? else { fail Error.Tls }
+        assert c.key == s.key && c.iv == s.iv && c.hp == s.hp
+        feed_crypto(mut client, .Handshake, take_flight(server, .Handshake)?)?
+        feed_crypto(mut server, .Handshake, take_flight(client, .Handshake)?)?
+        assert client.ready() && server.ready()
+        assert peer_parameters(client)? == b
+        assert peer_parameters(server)? == a
+        let .Some(write) = take_keys(client, .Application, true)? else { fail Error.Tls }
+        let .Some(read) = take_keys(server, .Application, false)? else { fail Error.Tls }
+        assert write.key == read.key && write.iv == read.iv
+        assert take_keys(client, .Application, true)?.is_none()
+    }
+}

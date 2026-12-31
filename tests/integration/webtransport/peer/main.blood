@@ -1,0 +1,91 @@
+/// Driver used only by independent interoperability tests. A line is one
+/// plaintext I/O or application operation. No networking or TLS runs here.
+namespace wtpeer
+
+priv fn output(mut session: webtransport.Session) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let lines = ""
+    for w in session.take_output() {
+        let t = match w.kind {
+            .Stream => "s", .Datagram => "d", .Stop => "stop", .ResetAt => "reset",
+        }
+        lines.push("wire $t ${w.id} ${if w.fin { 1u8 } else { 0u8 }} ${w.code} ${w.reliable_size} ${std.enc.hex_str(w.data.view_of())}\n")
+    }
+    for e in session.take_events() {
+        let t = match e.kind {
+            .Connected => "connected", .Rejected => "rejected", .Stream => "stream",
+            .Datagram => "datagram", .Stop => "stop", .Reset => "reset",
+            .Drain => "drain", .Closed => "closed",
+        }
+        lines.push("event $t ${e.id} ${if e.fin { 1u8 } else { 0u8 }} ${e.code} ${if e.has_code { 1u8 } else { 0u8 }} ${std.enc.hex_str(e.data.view_of())}\n")
+    }
+    lines.push(".\n")
+    std.sys.Stdio.write_out(lines)?
+}
+
+priv fn number(word: str) -> u64 fails { webtransport.Error } {
+    std.num.parse_u64(word) catch { _ => fail .Argument }
+}
+
+priv fn bytes(word: str) -> Vec<u8> fails { webtransport.Error } {
+    if word == "-" { return [] }
+    std.enc.hex_decode_vec(word) catch { _ => fail .Argument }
+}
+
+priv fn command(mut session: webtransport.Session, line: str) needs { std.sys.Stdio }
+    fails { std.sys.IoError, webtransport.Error } {
+    let w = line.split(" ")
+    if w.len() != 4 { fail .Argument }
+    let id = number(w[1])?
+    let n = number(w[2])?
+    match w[0] {
+        "s" => session.receive(id, bytes(w[3])?.view_of(), n != 0)?,
+        "d" => session.receive_datagram(bytes(w[3])?.view_of())?,
+        "reset" => session.receive_reset(id, n, number(w[3])?)?,
+        "stop" => session.receive_stop(id, n)?,
+        "open" => {
+            let opened = session.open_stream(n != 0)?
+            std.sys.Stdio.write_out("open $opened\n")?
+        }
+        "send" => session.send(id, bytes(w[3])?.view_of(), n != 0)?,
+        "datagram" => session.datagram(bytes(w[3])?.view_of())?,
+        "abort" => {
+            if n > 0xffff_ffff { fail .Argument }
+            session.reset(id, n.to_u32(), number(w[3])?)?
+        }
+        "drain" => session.drain()?,
+        "close" => {
+            if n > 0xffff_ffff { fail .Argument }
+            let reason = bytes(w[3])?.to_str() catch { _ => fail .Argument }
+            session.close(n.to_u32(), reason)?
+        }
+        _ => fail .Argument,
+    }
+    output(mut session)?
+}
+
+pub fn main() fails { std.sys.IoError, webtransport.Error, std.Malformed } {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.len() != 3 { fail .Argument }
+        let h3 = args[0] == "h3"
+        let session = webtransport.Session.new(webtransport.Config {
+            h3, server: args[1] == "server", authority: args[2].clone(), path: "/game",
+            max_datagram: 1150, reset_stream_at: h3,
+        })?
+        output(mut session)?
+        let input = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut input)? != 0 {
+            if input.len() > 1048576 { fail .Argument }
+            let start: u64 = 0
+            for i in 0..input.len() {
+                if input.byte(i) == 10 {
+                    let line = std.text.from_utf8_slice(input.view_of()[start..i])?
+                    command(mut session, line)?
+                    start = i + 1
+                }
+            }
+            input.consume(start)
+        }
+        if !input.is_empty() { fail .Argument }
+    }
+}

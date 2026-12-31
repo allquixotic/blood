@@ -1,0 +1,238 @@
+/// One WebTransport session per authenticated TLS connection. The driver provides TLS 1.3
+/// (ALPN h2 or h3) and QUIC in-order stream delivery. No game state lives in this layer.
+namespace webtransport
+
+pub const DRAFT_H3: u64 = 17
+pub const DRAFT_H2: u64 = 16
+pub const WT_ENABLED_H3: u64 = 0x20b8933b
+pub const WT_ENABLED_H2: u64 = 0x2b67
+pub const WT_ENABLED_H3_16: u64 = 0x2c7cf000
+pub const WT_ENABLED_H2_PROXYGEN: u64 = 0x2b60
+
+/// Auto prefers H3 draft 17, allowing draft 16 if that is the only match.
+/// H2 clients follow the server setting. An H2 server must explicitly
+/// choose Previous for Proxygen's reversed FIN tags on a dedicated endpoint.
+/// Proxygen is an explicit H3 server mode for the Devious Baton client
+/// which sends the three WT limits without the WT support setting.
+@derive(Copy, Eq, Show)
+pub enum Profile { Auto, Current, Previous, Proxygen }
+pub const WT_SESSION_GONE: u64 = 0x170d7b68
+pub const WT_BUFFERED_STREAM_REJECTED: u64 = 0x3994bd84
+pub const WT_FLOW_CONTROL_ERROR: u64 = 0x045d4487
+pub const WT_ALPN_ERROR: u64 = 0x0817b3dd
+pub const WT_REQUIREMENTS_NOT_MET: u64 = 0x212c0d48
+priv const MAX_VARINT: u64 = 0x3fff_ffff_ffff_ffff
+priv const MAX_STREAM_COUNT: u64 = 1u64 << 60u64
+priv const MAX_HEADERS: u64 = 16384
+priv const MAX_FRAME: u64 = 131072
+priv const MAX_PENDING: u64 = 1048576
+priv const MAX_RECORDS: u64 = 2048
+priv const MAX_STREAMS: u64 = 256
+// Reserve control space for terminating every live stream and reporting an error.
+priv const MAX_APP_RECORDS: u64 = MAX_RECORDS - MAX_STREAMS * 2 - 128
+priv const MAX_APP_BYTES: u64 = MAX_PENDING - 4096
+
+/// Errors during receive are terminal. A blocked application write is retryable after
+/// draining output or receiving credit. A rejected CONNECT produces a Rejected event.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Argument, Requirements, Settings, Id, Protocol, Frame, Compression, Headers,
+    Truncated, CriticalStream, FlowControl, StreamState, ResourceLimit, Blocked,
+    NotConnected, Closed, DatagramTooLarge, ApplicationProtocol,
+}
+
+@derive(Eq, Show)
+pub struct Config {
+    pub profile: Profile = .Auto,
+    pub server: bool = false,
+    pub h3: bool = true,
+    pub authority: str,
+    pub path: str = "/game",
+    /// Client Origin, or the only permitted browser Origin on a server. An empty
+    /// allowlist accepts native requests without Origin and rejects every Origin.
+    pub origin: str = "",
+    pub require_origin: bool = false,
+    /// Optional single application protocol to offer and require.
+    pub protocol: str = "",
+    /// Maximum usable QUIC DATAGRAM payload INCLUDING its Quarter Stream ID.
+    /// For h2 this is an application budget without capsule framing (0 selects 1150).
+    pub max_datagram: u64 = 0,
+    /// True only after QUIC negotiated RESET_STREAM_AT in both directions.
+    pub reset_stream_at: bool = false,
+    pub session_window: u32 = 262144,
+    pub stream_window: u32 = 65536,
+    pub uni_streams: u32 = 16,
+    pub bidi_streams: u32 = 16,
+}
+
+@derive(Copy, Eq, Show)
+pub enum WireKind { Stream, Datagram, ResetAt, Stop }
+
+/// H2 emits only Stream with id 0 (TLS plaintext). For H3, id is the actual QUIC
+/// stream ID and reliable_size is a stream offset including any WebTransport header.
+@derive(Eq, Show)
+pub struct Wire {
+    pub kind: WireKind = .Stream,
+    pub id: u64 = 0,
+    pub data: Vec<u8> = [],
+    pub fin: bool = false,
+    pub code: u64 = 0,
+    pub reliable_size: u64 = 0,
+    /// Local monotone deadline for an unreliable payload. Zero means the
+    /// driver selects its normal bound. Never encoded on the wire.
+    pub expires_at: u64 = 0,
+}
+
+@derive(Copy, Eq, Show)
+pub enum EventKind { Connected, Rejected, Stream, Datagram, Reset, Stop, Drain, Closed }
+
+/// Connected/Rejected carry the HTTP status code. Stream IDs are opaque to the game.
+@derive(Eq, Show)
+pub struct Event {
+    pub kind: EventKind,
+    pub id: u64 = 0,
+    pub data: Vec<u8> = [],
+    pub fin: bool = false,
+    pub code: u64 = 0,
+    pub has_code: bool = true,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Negotiated {
+    /// Always resolved. Proxygen H2 is identified by Previous and draft 0
+    /// because its stream FIN tags differ from the published drafts.
+    pub profile: Profile,
+    pub draft: u64,
+    pub session_id: u64,
+    pub unreliable: bool,
+    pub max_datagram: u64,
+    pub reset_stream_at: bool,
+    pub flow_control: bool,
+    pub peer_data: u64,
+    pub peer_uni: u64,
+    pub peer_bidi: u64,
+}
+
+@derive(Copy)
+priv struct Limits {
+    data: u64 = 0,
+    uni: u64 = 0,
+    bidi: u64 = 0,
+    stream_uni: u64 = 0,
+    stream_local: u64 = 0,
+    stream_remote: u64 = 0,
+}
+
+@derive(Copy)
+priv struct Channel {
+    id: u64,
+    tx: u64 = 0,
+    rx: u64 = 0,
+    tx_limit: u64 = MAX_VARINT,
+    rx_limit: u64 = MAX_VARINT,
+    tx_header: u64 = 0,
+    rx_header: u64 = 0,
+    tx_done: bool = false,
+    rx_done: bool = false,
+    tx_stop: bool = false,
+    rx_stop: bool = false,
+    credited: bool = false,
+}
+
+@derive(Copy)
+priv struct Retired {
+    first: u64,
+    last: u64,
+}
+
+priv struct Field {
+    name: str,
+    value: str,
+}
+
+priv struct Dynamic {
+    fields: Vec<Field> = [],
+    size: u64 = 0,
+    capacity: u64 = 4096,
+}
+
+priv struct H2 {
+    input: Vec<u8> = [],
+    preface: bool = false,
+    acked: bool = false,
+    connect: bool = false,
+    wt_enabled: bool = false,
+    proxygen: bool = false,
+    continuation: bool = false,
+    header_fin: bool = false,
+    fields: Vec<u8> = [],
+    dynamic: Dynamic = Dynamic {},
+    initial: Limits = Limits {},
+    tx_conn: i64 = 65535,
+    tx_stream: i64 = 65535,
+    tx_initial: i64 = 65535,
+    rx_window: u64 = 65535,
+    pending: Vec<u8> = [],
+    pending_fin: bool = false,
+    queued_fin: bool = false,
+}
+
+@derive(Copy, Eq)
+priv enum InputKind { Prefix, Control, Connect, Data, Encoder, Decoder, Ignore }
+
+priv struct Input {
+    id: u64,
+    kind: InputKind = .Prefix,
+    header: u64 = 0,
+    sid: u64 = 0,
+    data: Vec<u8> = [],
+    fin: bool = false,
+    reset_code: Option<u64> = .None,
+    final_size: u64 = 0,
+    stop_code: Option<u64> = .None,
+}
+
+priv struct H3 {
+    inputs: Vec<Input> = [],
+    connect_stopped: bool = false,
+    control: bool = false,
+    connect: bool = false,
+    encoder: bool = false,
+    decoder: bool = false,
+    early: Vec<Wire> = [],
+    buffered: u64 = 0,
+}
+
+pub struct Session {
+    priv config: Config,
+    priv sid: u64,
+    priv settings: bool = false,
+    priv requested: bool = false,
+    priv connected: bool = false,
+    priv draining: bool = false,
+    priv closed: bool = false,
+    priv remote_close: bool = false,
+    priv remote_fin: bool = false,
+    priv terminal: bool = false,
+    priv flow: bool = true,
+    priv peer: Limits = Limits {},
+    priv local: Limits = Limits {},
+    priv tx: u64 = 0,
+    priv rx: u64 = 0,
+    priv tx_uni: u64 = 0,
+    priv tx_bidi: u64 = 0,
+    priv bidi_blocked: bool = false,
+    priv uni_blocked: bool = false,
+    priv data_blocked: bool = false,
+    priv rx_uni: u64 = 0,
+    priv rx_bidi: u64 = 0,
+    priv streams: Vec<Channel> = [],
+    priv retired: Vec<Retired> = [],
+    priv capsules: Vec<u8> = [],
+    priv output: Vec<Wire> = [],
+    priv events: Vec<Event> = [],
+    priv queued: u64 = 0,
+    priv delivered: u64 = 0,
+    priv two: H2 = H2 {},
+    priv three: H3 = H3 {},
+}

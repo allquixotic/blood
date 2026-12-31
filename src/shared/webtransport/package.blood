@@ -1,0 +1,5 @@
+/// WebTransport over HTTP/3 and HTTP/2. TLS, QUIC, clocks and I/O live outside this package.
+Package {
+    name: "webtransport"
+    caps: []
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "ulnet"
+    caps: [.Clock, .Fs, .Net, .Random]
+    deps: [
+        Dep { name: "ulquic", allow_ffi: true, caps: [.Fs, .Random] },
+        Dep { name: "webtransport" }
+    ]
+    test_caps: [.Env, .Process, .Stdio, .Tty]
+}

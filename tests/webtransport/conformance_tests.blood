@@ -1,0 +1,254 @@
+namespace webtransport
+
+test "completed streams free storage and old stream IDs cannot reopen" {
+    for h3 in [false, true] {
+        let c = Session.new(config_for(h3, false))?
+        let s = Session.new(config_for(h3, true))?
+        establish(mut c, mut s, false)?
+        for i in 0..600 {
+            let id = c.open_stream(true)?
+            assert id == i * 4 + (if h3 { 6 } else { 2 })
+            c.send(id, b"x", true)?
+            transfer(mut c, mut s, false)?
+            let e = s.take_events()
+            assert e.len() == 2 && e[1].id == id && e[1].fin
+            transfer(mut s, mut c, false)?
+        }
+        assert c.streams.len() <= MAX_STREAMS && s.streams.len() <= MAX_STREAMS
+        assert s.retired.len() == 1
+        assert (try incoming(mut s, if h3 { 6 } else { 2 }, 0)).is_err()
+    }
+}
+
+test "H3 buffers a reset, a stop, a datagram and CONNECT before SETTINGS" {
+    let c = Session.new(config_for(true, false))?
+    let s = Session.new(config_for(true, true))?
+    let settings = c.take_output()
+    transfer(mut s, mut c, false)?
+    transfer(mut c, mut s, true)?
+    s.receive(6, b"@T\x00abc", false)?
+    s.receive_reset(6, h3_error(17), 12)?
+    s.receive_stop(4, h3_error(20))?
+    s.receive(4, b"@A\x00xyz", false)?
+    s.receive_datagram(b"\x00pos")?
+    assert !s.is_connected() && s.take_events().is_empty()
+    feed(mut s, settings[0], true)?
+    let events = s.take_events()
+    assert events.len() == 6 && events[0].kind == .Connected
+    let reset = false
+    let stop = false
+    for event in events {
+        if event.kind == .Reset { reset = event.id == 6 && event.code == 17 }
+        if event.kind == .Stop { stop = event.id == 4 && event.code == 20 }
+    }
+    assert reset && stop && s.rx == 12
+    assert events[5].kind == .Datagram && events[5].data.to_str()? == "pos"
+}
+
+test "H3 critical stream resets are fatal and protocol STOP codes stay unmapped" {
+    let c = Session.new(config_for(true, false))?
+    let s = Session.new(config_for(true, true))?
+    establish(mut c, mut s, false)?
+    let id = c.open_stream(false)?
+    let _ = c.take_output()
+    c.receive_stop(id, WT_BUFFERED_STREAM_REJECTED)?
+    let stopped = c.take_events()
+    assert stopped.len() == 1 && stopped[0].kind == .Stop && !stopped[0].has_code
+    let reset = c.take_output()
+    assert reset.len() == 1 && reset[0].kind == .ResetAt && reset[0].reliable_size == 3
+    assert reset[0].code == WT_BUFFERED_STREAM_REJECTED
+    assert (try c.receive_reset(3, 0, 0)).is_err()
+    assert c.is_closed()
+    assert (try c.receive_datagram(b"\x00")).is_err()
+    assert (try s.receive_stop(3, 0)).is_err()
+    assert s.is_closed()
+}
+
+test "HTTP/2 window stall retains a partial reliable capsule and blocks stale datagrams" {
+    let c = Session.new(config_for(false, false))?
+    let s = Session.new(config_for(false, true))?
+    establish(mut c, mut s, false)?
+    let config: Vec<u8> = []
+    setting(mut config, 4, 2)
+    h2_frame(mut s, 4, 0, 0, config.view_of())?
+    transfer(mut s, mut c, false)?
+    let id = c.open_stream(false)?
+    c.send(id, b"action", true)?
+    assert !c.two.pending.is_empty()
+    assert (try c.datagram(b"old")).is_err()
+    let sent = c.take_output()
+    assert sent.len() == 2 && sent[0].data[3] == 4 && sent[1].data.len() == 11
+    // The extra SETTINGS originated in this test, so consume its ACK here.
+    feed(mut s, sent[1], true)?
+    assert s.take_events().is_empty()
+    h2_frame(mut s, 8, 0, 1, b"\x00\x00\x00\x80")?
+    transfer(mut s, mut c, true)?
+    assert c.two.pending.is_empty()
+    c.datagram(b"new")?
+    transfer(mut c, mut s, true)?
+    let e = s.take_events()
+    assert e.len() == 3 && e[1].fin && e[1].data.to_str()? == "action"
+    assert e[2].kind == .Datagram && e[2].data.to_str()? == "new"
+}
+
+test "HTTP/2 connection and stream WINDOW_UPDATE resume a 120000-byte capsule" {
+    let c = Session.new(config_for(false, false))?
+    let config = config_for(false, true)
+    config.stream_window = 131072
+    let s = Session.new(config)?
+    establish(mut c, mut s, false)?
+    let id = c.open_stream(true)?
+    let data = Vec.zeroed_u8(120000)
+    data[119999] = 99
+    c.send(id, data.view_of(), true)?
+    assert h2_credit(c) == 0 && !c.two.pending.is_empty()
+    transfer(mut c, mut s, false)?
+    let start = s.take_events()
+    assert start.len() == 1 && start[0].data.is_empty()
+    // The first update covers only the half window consumed at the low-water mark.
+    transfer(mut s, mut c, false)?
+    transfer(mut c, mut s, false)?
+    assert !c.two.pending.is_empty()
+    transfer(mut s, mut c, false)?
+    transfer(mut c, mut s, false)?
+    assert c.two.pending.is_empty()
+    let e = s.take_events()
+    assert e.len() == 1 && e[0].fin && e[0].data == data
+}
+
+test "HTTP/2 CLOSE waits for the actual connection window before queuing END_STREAM" {
+    let c = Session.new(config_for(false, false))?
+    let s = Session.new(config_for(false, true))?
+    establish(mut c, mut s, false)?
+    c.two.tx_conn = 0
+    c.close(0, "done")?
+    assert c.is_closed() && !c.h2_fin_queued() && c.take_output().is_empty()
+    h2_frame(mut s, 8, 0, 0, b"\x00\x00\x00\x04")?
+    transfer(mut s, mut c, true)?
+    assert !c.h2_fin_queued()
+    transfer(mut c, mut s, true)?
+    assert !s.peer_closed() && !s.peer_fin()
+    h2_frame(mut s, 8, 0, 0, b"\x00\x00\x00\x40")?
+    transfer(mut s, mut c, true)?
+    assert c.h2_fin_queued()
+    transfer(mut c, mut s, true)?
+    assert s.peer_closed() && s.peer_fin() && s.h2_fin_queued()
+    transfer(mut s, mut c, true)?
+    assert c.peer_fin()
+}
+
+test "peer close capsule and peer FIN are independent from local closure" {
+    for h3 in [true, false] {
+        let c = Session.new(config_for(h3, false))?
+        let s = Session.new(config_for(h3, true))?
+        establish(mut c, mut s, false)?
+        c.close(0, "done")?
+        assert c.is_closed() && !c.peer_closed() && !c.peer_fin()
+        let wire = c.take_output()
+        wire[0].fin = false
+        if !h3 { wire[0].data[4] = 0 }
+        feed(mut s, wire[0], false)?
+        assert s.peer_closed() && !s.peer_fin()
+        end_connect(mut c)?
+        transfer(mut c, mut s, true)?
+        transfer(mut s, mut c, true)?
+        assert s.peer_fin() && c.peer_closed() && c.peer_fin()
+    }
+}
+
+test "H2 CONTINUATION preserves headers and prohibits interleaved PING" {
+    for invalid in [false, true] {
+        let c = Session.new(config_for(false, false))?
+        let s = Session.new(config_for(false, true))?
+        transfer(mut c, mut s, false)?
+        transfer(mut s, mut c, false)?
+        let request = c.take_output()
+        assert request.len() == 2
+        feed(mut s, request[0], false)?
+        let bytes = request[1].data
+        h2_frame(mut c, 1, 0, 1, bytes.view_range(9, 12))?
+        transfer(mut c, mut s, true)?
+        assert !s.is_connected()
+        if invalid {
+            h2_frame(mut c, 6, 0, 0, b"12345678")?
+            assert (try transfer(mut c, mut s, false)).is_err()
+            assert s.is_closed()
+        } else {
+            h2_frame(mut c, 9, 4, 1, bytes.view_range(12, bytes.len()))?
+            transfer(mut c, mut s, true)?
+            assert s.is_connected()
+        }
+    }
+}
+
+test "nonincreasing WT_MAX_DATA fails closed and signals a protocol error" {
+    for h3 in [false, true] {
+        let c = Session.new(config_for(h3, false))?
+        let s = Session.new(config_for(h3, true))?
+        establish(mut c, mut s, false)?
+        credit(mut s, MAX_DATA, 0, c.peer.data)?
+        assert (try transfer(mut s, mut c, true)).is_err()
+        assert c.is_closed() && (try c.send(0, b"late", true)).is_err()
+        let signals = c.take_output()
+        if h3 {
+            assert signals.len() == 2 && signals[0].kind == .ResetAt && signals[1].kind == .Stop
+            assert signals[0].id == 0 && signals[0].code == WT_FLOW_CONTROL_ERROR
+        } else {
+            assert signals.len() == 1 && signals[0].data[3] == 3
+            assert std.bytes.load_u32_be(signals[0].data.view_of(), 9) == 3
+        }
+    }
+}
+
+test "H2 reset must exactly match sent byte count and cannot repeat" {
+    for n in [2u64, 3u64, 4u64] {
+        let c = Session.new(config_for(false, false))?
+        let s = Session.new(config_for(false, true))?
+        establish(mut c, mut s, false)?
+        let id = c.open_stream(true)?
+        c.send(id, b"abc", false)?
+        transfer(mut c, mut s, false)?
+        code_capsule(mut c, RESET, id, 89, n)?
+        if n == 3 {
+            transfer(mut c, mut s, true)?
+            code_capsule(mut c, RESET, id, 89, n)?
+        }
+        assert (try transfer(mut c, mut s, true)).is_err()
+        assert s.is_closed()
+    }
+}
+
+test "extension settings, unknown capsules and invalid UTF-8 close reasons" {
+    for h3 in [false, true] {
+        let c = Session.new(config_for(h3, false))?
+        let s = Session.new(config_for(h3, true))?
+        establish(mut c, mut s, false)?
+        send_capsule(mut c, 0x7777, b"ignore", false)?
+        transfer(mut c, mut s, true)?
+        assert s.take_events().is_empty()
+        send_capsule(mut c, CLOSE, b"\x00\x00\x00\x00\xc0\xaf", true)?
+        assert (try transfer(mut c, mut s, true)).is_err()
+        assert s.is_closed()
+    }
+    let c = Session.new(config_for(true, false))?
+    assert (try c.receive(3, b"\x00\x04\x04\x08\x01\x08\x01", false)).is_err()
+    assert c.is_closed()
+    let s = Session.new(config_for(true, true))?
+    assert (try s.receive(2, b"\x00\x04\x02\x33\x01", false)).is_err()
+    assert s.is_closed()
+}
+
+test "a saturated output queue keeps room for close and open-stream cancellation" {
+    let c = Session.new(config_for(true, false))?
+    let s = Session.new(config_for(true, true))?
+    establish(mut c, mut s, false)?
+    let id = c.open_stream(false)?
+    for i in 1..MAX_APP_RECORDS { c.datagram(b"")? }
+    assert (try c.datagram(b"blocked")).is_err()
+    c.close(5, "shutdown")?
+    let w = c.take_output()
+    assert w.len() == MAX_APP_RECORDS + 3
+    assert w[MAX_APP_RECORDS].fin
+    assert w[MAX_APP_RECORDS + 1].kind == .ResetAt && w[MAX_APP_RECORDS + 1].id == id
+    assert w[MAX_APP_RECORDS + 2].kind == .Stop
+}

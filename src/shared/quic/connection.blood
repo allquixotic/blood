@@ -1,0 +1,345 @@
+namespace ulquic
+
+/// The caller owns UDP, supplies a monotonic millisecond clock and preserves
+/// the fixed peer address. No socket, callback, clock or thread in this type.
+pub linear struct Connection {
+    priv tls: Tls
+    priv state: Engine
+}
+
+/// RepeatPrefix sends one extra padded Initial when the ClientHello spans
+/// multiple packets. This can help peers that need the first fragment to
+/// establish a stable connection ID. It costs one MTU even on a healthy path.
+@derive(Copy, Eq, Show)
+pub enum Startup { Normal, RepeatPrefix }
+
+pub fn Connection.connect(id: Identity, now: u64, startup: Startup = .Normal) -> Connection needs { Aws, TlsAbi, std.sys.Fs } fails { Error } {
+    if id.server || now > MAX_INT { fail .Invalid }
+    let local = fresh_id()?
+    let original = fresh_id()?
+    let tls = Tls.new(id, true, parameters(false, local, [])?)?
+    errdefer tls.destroy()
+    let state = Engine {
+        spaces: [start_space(original, false)?, Space {}, Space {}],
+        channels: Channels { server: false }, local, remote: original.clone(), original,
+        last: now, last_rx: now, last_tx: now, validated: true
+    }
+    feed_crypto(mut tls, .Initial, [])?
+    sync_tls(mut state, tls)?
+    if startup == .RepeatPrefix && state.spaces[0].pending.len() > 1 {
+        let .Some(head) = state.spaces[0].pending.front() else { fail .Invalid }
+        // Schedule through normal congestion control and packet protection.
+        // Only the original is eligible for loss recovery and Retry.
+        let duplicate = head.to_owned()
+        duplicate.reliable = false
+        state.spaces[0].pending.push_front(move duplicate)
+    }
+    Connection { tls, state }
+}
+
+/// Validate the first Initial before allocating TLS state or touching a certificate.
+/// The Initial is consumed by this call. Subsequent datagrams go to receive().
+pub fn Connection.accept(id: Identity, first: [u8], now: u64) -> Connection needs { Aws, TlsAbi, std.sys.Fs } fails { Error } {
+    if !id.server || now > MAX_INT { fail .Invalid }
+    if first.len() < MTU { fail .Discard }
+    let h = inspect(first, 8)?
+    if h.level != .Initial || h.retry || h.dst.len() < 8 || !h.token.is_empty() { fail .Discard }
+    let initial = start_space(h.dst, true)?
+    let .Some(read) = initial.read else { fail .Crypto }
+    let _ = open_packet(read, first, h, 0)?
+    let local = fresh_id()?
+    let tls = Tls.new(id, true, parameters(true, local, h.dst)?)?
+    let state = Engine {
+        spaces: [initial, Space {}, Space {}], channels: Channels { server: true },
+        local, remote: h.src, original: h.dst, last: now, last_rx: now, last_tx: now
+    }
+    let c = Connection { tls, state }
+    errdefer c.destroy()
+    c.receive(first, now)?
+    c
+}
+
+pub fn Connection.destroy(move c: Connection) needs { TlsAbi } {
+    let Connection { tls, state } = move c
+    forget(mut state.epoch.previous)
+    forget(mut state.epoch.next)
+    for i in 0..3 { discard_space(mut state.spaces[i], mut state.recovery) }
+    tls.destroy()
+}
+
+pub fn Connection.ready(c: Connection) -> bool { c.state.established && !c.state.closed && !c.state.closing }
+/// A valid Initial or Retry establishes that UDP was reachable. This is
+/// deliberately separate from successful server authentication.
+pub fn Connection.peer_responded(c: Connection) -> bool { c.state.observed || c.state.retry.is_some() }
+pub fn Connection.confirmed(c: Connection) -> bool { c.state.confirmed }
+pub fn Connection.closed(c: Connection) -> bool { c.state.closed }
+pub fn Connection.limits(c: Connection) -> Limits { c.state.channels.limits.clone() }
+pub fn Connection.datagram_limit(c: Connection) -> u64 { max_datagram(c.state.channels, c.state.remote.len()) }
+pub fn Connection.key_updates(c: Connection) -> u64 { c.state.epoch.number }
+pub fn Connection.losses(c: Connection) -> u64 { c.state.recovery.lost }
+/// Distinguish local expiry before a successful send, received packets
+/// discarded by QUIC, and reliable frames obsoleted by stream state.
+pub fn Connection.expired_datagrams(c: Connection) -> u64 { c.state.expired_datagrams }
+pub fn Connection.discarded_packets(c: Connection) -> u64 { c.state.discarded_packets }
+pub fn Connection.obsolete_frames(c: Connection) -> u64 { c.state.obsolete_frames }
+pub fn Connection.dropped(c: Connection) -> u64 {
+    c.expired_datagrams().saturating_add(c.discarded_packets()).saturating_add(c.obsolete_frames())
+}
+pub fn Connection.rtt(c: Connection) -> u64 { c.state.recovery.smoothed }
+
+/// Sender-side diagnostics in bytes and milliseconds. Counts describe
+/// blocked transmit polls, never payloads or a sample of application data.
+@derive(Copy, Eq, Show)
+pub struct Congestion {
+    pub window: u64
+    pub in_flight: u64
+    pub probe_ms: u64
+    pub blocked: u64
+    pub paced: u64
+    pub persistent: u64
+}
+
+pub fn Connection.congestion(c: Connection) -> Congestion {
+    let r = c.state.recovery
+    Congestion {
+        window: r.window, in_flight: r.in_flight,
+        probe_ms: pto(r, c.state.channels.limits.ack_delay),
+        blocked: r.blocked, paced: r.paced, persistent: r.persistent,
+    }
+}
+
+/// Only call for a packet still held after send_to returned WouldBlock,
+/// before polling transmit again. Forget expired movement without reporting
+/// network loss or spending its packet number twice. A piggybacked ACK
+/// returns to the queue. Ordered, control and handshake packets never expire.
+pub fn Connection.expire_unsent(mut c: Connection, now: u64) -> bool fails { Error } {
+    let .Some(held) = c.state.held else { return false }
+    if now < held.deadline { return false }
+    let n = c.state.spaces[2].outstanding.len()
+    if n == 0 || c.state.spaces[2].outstanding[n - 1].number != held.packet { fail .Invalid }
+    let item = c.state.spaces[2].outstanding.pop() catch { NotFound => fail .Invalid }
+    c.state.held = .None
+    c.state.recovery.in_flight -= item.bytes
+    c.state.recovery.tokens = std.num.min(INITIAL_TOKENS, c.state.recovery.tokens + item.bytes * 1000)
+    c.state.sent -= item.bytes
+    c.state.expired_datagrams = c.state.expired_datagrams.saturating_add(1)
+    if held.had_ack {
+        c.state.spaces[2].ack = true
+        if held.epoch == c.state.epoch.number { c.state.epoch.sent_ack = held.acknowledged }
+    }
+    c.state.last_tx = held.last_tx
+    c.state.restart = c.state.restart || held.restart
+    true
+}
+
+pub fn Connection.take_events(mut c: Connection) -> Vec<Delivery> {
+    c.state.channels.event_bytes = 0
+    std.mem.replace(mut c.state.channels.events, [])
+}
+
+/// Classify a close already queued when a caller woke after its idle
+/// deadline. No acknowledgement, frame delivery, key change or session
+/// revival is possible here. Only fresh authenticated 1-RTT packets in the
+/// last active phase can distinguish explicit exit from silent expiry.
+pub fn Connection.queued_close(c: Connection, data: [u8]) -> bool needs { Aws } {
+    if !c.state.closed || !c.state.established { return false }
+    let .Ok(h) = try inspect(data, c.state.local.len()) else { return false }
+    if h.level != .Application || h.dst != c.state.local { return false }
+    let .Some(read) = c.state.spaces[2].read else { return false }
+    let .Ok(packet) = try open_packet(read, data, h, c.state.spaces[2].received.expected) else { return false }
+    if packet.phase != c.state.epoch.phase || packet.number < c.state.spaces[2].received.floor ||
+       contains_pn(c.state.spaces[2].received.ranges, packet.number) { return false }
+    let at: u64 = 0
+    while at < packet.frames.len() {
+        let .Ok(frame) = try parse_frame(packet.frames, mut at, .Application) else { return false }
+        if frame.kind == 0x1c || frame.kind == 0x1d { return true }
+    }
+    false
+}
+
+pub fn Connection.receive(mut c: Connection, data: [u8], now: u64) needs { Aws, TlsAbi } fails { Error } {
+    clock_step(mut c.state, now)?
+    if data.len() > 65535 { fail .Invalid }
+    c.state.received = c.state.received.saturating_add(data.len())
+    if !c.state.validated && !data.is_empty() {
+        // The socket owner already matched the fixed path. Count the
+        // entire datagram even if inspection discards a trailing packet.
+        for i in 0..3 { c.state.spaces[i].credit_blocked = false }
+    }
+    let p: u64 = 0
+    while p < data.len() {
+        let rest = data[p..data.len()]
+        let h = inspect(rest, c.state.local.len()) catch {
+            Error.Discard | Error.Truncated | Error.Unsupported => {
+                c.state.discarded_packets = c.state.discarded_packets.saturating_add(1)
+                return
+            },
+            _ => ?
+        }
+        if c.state.channels.server && h.level == .Initial && data.len() < MTU {
+            c.state.discarded_packets = c.state.discarded_packets.saturating_add(1)
+            return
+        }
+        accept_packet(mut c.state, mut c.tls, h, rest[0..h.end]) catch {
+            Error.Discard => c.state.discarded_packets = c.state.discarded_packets.saturating_add(1),
+            _ => ?
+        }
+        if c.state.closed { break }
+        p += h.end
+    }
+}
+
+pub fn Connection.send(mut c: Connection, id: u64, data: [u8], fin: bool) fails { Error } {
+    if !c.ready() { fail .Closed }
+    write_stream(mut c.state.channels, mut c.state.spaces[2], id, data, fin)?
+}
+
+/// Expiry is absolute. An expired datagram is dropped without consuming
+/// reliable credit or blocking an outgoing control frame.
+pub fn Connection.datagram(mut c: Connection, data: [u8], expires_ms: u64) fails { Error } {
+    if !c.ready() { fail .Closed }
+    if expires_ms <= c.state.last { fail .Timeout }
+    if c.state.channels.limits.datagram == 0 { fail .Unsupported }
+    if data.len() > c.datagram_limit() || c.state.datagrams >= 64 ||
+       frame_count(c.state.spaces[2]) >= APPLICATION_FRAMES { fail .Limit }
+    queue(mut c.state.spaces[2], Pending { data: encoded(0x30, [], data)?, reliable: false, expires: expires_ms })?
+    c.state.datagrams += 1
+}
+
+pub fn Connection.reset(mut c: Connection, id: u64, code: u64, keep: u64) fails { Error } {
+    if !c.ready() { fail .Closed }
+    reset_sender(mut c.state.channels, mut c.state.spaces[2], id, code, keep)?
+}
+
+pub fn Connection.stop(mut c: Connection, id: u64, code: u64) fails { Error } {
+    if !c.ready() { fail .Closed }
+    let _ = stream_index(mut c.state.channels, id, false, false)?
+    control(mut c.state.spaces[2], 5, [id, code])?
+}
+
+pub fn Connection.close(mut c: Connection, code: u64) fails { Error } {
+    if !c.ready() { fail .Closed }
+    queue(mut c.state.spaces[2], Pending { data: encoded(0x1d, [code, 0], [])?, reliable: false })?
+    c.state.closing = true
+}
+
+priv fn prune(mut e: Engine, i: u64, now: u64) fails { Error } {
+    while e.spaces[i].pending.front() is .Some(head) {
+        if !obsolete(e.channels, head, now) { break }
+        if head.expires > 0 {
+            e.datagrams -= 1
+            e.expired_datagrams = e.expired_datagrams.saturating_add(1)
+        } else { e.obsolete_frames = e.obsolete_frames.saturating_add(1) }
+        let .Some(item) = e.spaces[i].pending.pop_front() else { fail .Invalid }
+        if item.stream is .Some(id) { release_frame(mut e.channels, mut e.spaces[i], id)? }
+    }
+}
+
+priv fn emit(mut e: Engine, i: u64, now: u64, move probe: Option<Pending>) -> Option<Vec<u8>> needs { Aws } fails { Error } {
+    prune(mut e, i, now)?
+    if e.spaces[i].write.is_none() { return .None }
+    let send = (probe.is_some() || !e.spaces[i].pending.is_empty()) && permit(mut e.recovery, probe.is_some())
+    if !send && !e.spaces[i].ack { return .None }
+    if i == 2 && e.spaces[i].protected >= UPDATE_AFTER && can_update(e) { rotate(mut e)? }
+    if e.spaces[i].protected >= PROTECTION_BUDGET { e.closed = true; fail .Limit }
+    let .Some(keys) = e.spaces[i].write else { fail .Invalid }
+    let header = SendHeader {
+        phase: i == 2 && e.epoch.phase, level: at_level(i), dst: e.remote.clone(), src: e.local.clone(), number: e.spaces[i].next,
+        token: if i == 0 { e.token.clone() } else { [] }
+    }
+    let overhead = if i == 2 { 21 + e.remote.len() } else { 48 + e.remote.len() + e.token.len() }
+    let frames = std.bytes.Bytes.new()
+    if e.spaces[i].ack {
+        let ack = ack_bytes(e.spaces[i].received)?
+        frames.push_bytes(ack)
+    }
+    let ack_size = frames.len()
+    let with_data = false
+    if send {
+        let data = if probe is .Some(item) { item.data.view_of() } else {
+            let .Some(head) = e.spaces[i].pending.front() else { fail .Invalid }
+            head.data.view_of()
+        }
+        if frames.len() + data.len() + overhead <= MTU {
+            frames.push_bytes(data)
+            with_data = true
+        } else if frames.is_empty() { fail .Limit }
+    }
+    let minimum: u64 = if i == 0 && (with_data || !e.channels.server) { MTU } else { 0 }
+    let allowance = if e.validated { MAX_INT } else { e.received.saturating_mul(3).saturating_sub(e.sent) }
+    let packet = seal_packet(keys, header, frames.view_of(), minimum, allowance)?
+    if packet.is_none() && with_data && ack_size > 0 {
+        // An ACK-only server Initial can fit even when sending the next
+        // CRYPTO frame would require padding beyond the allowance.
+        packet = seal_packet(keys, header, frames.view_of()[0..ack_size], 0, allowance)?
+        with_data = false
+    }
+    let .Some(wire) = packet else {
+        e.spaces[i].credit_blocked = true
+        return .None
+    }
+    e.spaces[i].protected += 1
+    if wire.len() > MTU { fail .Limit }
+    e.sent += wire.len()
+    e.spaces[i].next += 1
+    let had_ack = e.spaces[i].ack
+    let acknowledged = e.epoch.sent_ack
+    if i == 2 && e.spaces[i].ack && e.epoch.read_first.is_some() { e.epoch.sent_ack = true }
+    e.spaces[i].ack = false
+    if with_data {
+        let payload = if probe.take() is .Some(copy) {
+            if copy.stream is .Some(id) { retain_probe(mut e.channels, id)? }
+            e.recovery.backoff = std.num.min(8, e.recovery.backoff + 1)
+            copy
+        } else {
+            let .Some(queued) = e.spaces[i].pending.pop_front() else { fail .Invalid }
+            queued
+        }
+        if payload.expires > 0 {
+            e.datagrams -= 1
+            e.held = .Some(HeldDatagram {
+                packet: header.number, deadline: payload.expires, had_ack, acknowledged,
+                epoch: e.epoch.number, last_tx: e.last_tx, restart: e.restart,
+            })
+        }
+        if payload.data[0] == 0x1d { e.closed = true }
+        else {
+            if e.restart { e.last_tx = now; e.restart = false }
+            e.recovery.in_flight += wire.len()
+            e.recovery.tokens = e.recovery.tokens.saturating_sub(wire.len() * 1000)
+            let acked_before = e.spaces[i].largest_acked ?? 0
+            e.spaces[i].outstanding.push(Flight {
+                number: header.number, sent: now, bytes: wire.len(), measured: e.recovery.minimum != MAX_INT,
+                acked_before, payload,
+            })
+        }
+        if i == 1 && !e.channels.server && !e.spaces[0].retired { discard_space(mut e.spaces[0], mut e.recovery) }
+    }
+    .Some(wire)
+}
+
+/// Poll until None, then wait for a received UDP datagram or a timer tick.
+pub fn Connection.transmit(mut c: Connection, now: u64) -> Option<Vec<u8>> needs { Aws } fails { Error } {
+    if c.state.closed { return .None }
+    c.state.held = .None
+    clock_step(mut c.state, now)?
+    refill(mut c.state.recovery, now)
+    for i in 0..3 {
+        if c.state.spaces[i].retired || c.state.spaces[i].credit_blocked { continue }
+        let delay: u64 = if i == 2 { c.state.channels.limits.ack_delay } else { 0 }
+        losses(mut c.state.spaces[i], mut c.state.recovery, now, c.state.channels.limits.ack_delay)?
+        // RFC 9002 6.2.2.1. A client can have every packet acknowledged
+        // while the server is still waiting for address validation.
+        let idle_since: Option<u64> = .None
+        if !c.state.confirmed && !c.state.channels.server && c.state.recovery.in_flight == 0 &&
+           c.state.spaces[1].largest_acked.is_none() && c.state.spaces[i].pending.is_empty() {
+            let target: u64 = if c.state.spaces[1].write.is_some() { 1 } else { 0 }
+            if target == i { idle_since = .Some(c.state.last_rx) }
+        }
+        let probe: Option<Pending> = if i != 2 || c.state.confirmed {
+            timeout_probe(c.state.channels, c.state.spaces[i], c.state.recovery, now, delay, idle_since)?
+        } else { .None }
+        if emit(mut c.state, i, now, move probe)? is .Some(packet) { return .Some(packet) }
+    }
+    .None
+}

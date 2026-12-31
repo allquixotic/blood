@@ -1,0 +1,192 @@
+namespace ulquic
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Stream, Datagram, Reset, Stop, Closed }
+
+@derive(Eq, Show)
+pub struct Delivery {
+    pub kind: Kind
+    pub id: u64 = 0
+    pub data: Vec<u8> = []
+    pub fin: bool = false
+    pub code: u64 = 0
+    pub final_size: u64 = 0
+}
+
+priv struct Stream {
+    id: u64
+    rx: Reassembly = Reassembly {}
+    rx_limit: u64 = STREAM_WINDOW
+    tx_limit: u64 = 0
+    sent: u64 = 0
+    ended: bool = false
+    references: u64 = 0
+    reset_at: Option<u64> = .None
+}
+
+priv struct Channels {
+    server: bool
+    limits: Limits = Limits {}
+    streams: Vec<Stream> = []
+    retired: Vec<ClosedRange> = []
+    finals: std.VecDeque<FinalSize> = std.VecDeque.new<FinalSize>()
+    ceilings: [u64; 4] = [LOCAL_STREAMS; 4]
+    advertised: [u64; 4] = [LOCAL_STREAMS; 4]
+    sent: u64 = 0
+    received: u64 = 0
+    consumed: u64 = 0
+    allowed: u64 = WINDOW
+    events: Vec<Delivery> = []
+    event_bytes: u64 = 0
+}
+
+priv fn event(mut c: Channels, move d: Delivery) fails { Error } {
+    if c.events.len() >= 1024 || c.event_bytes + d.data.len() > WINDOW { fail .Limit }
+    c.event_bytes += d.data.len()
+    c.events.push(move d)
+}
+
+priv fn local_id(server: bool, id: u64) -> bool { (id & 1 != 0) == server }
+
+priv fn stream_index(mut c: Channels, id: u64, sending: bool, initiator: bool) -> u64 fails { Error } {
+    let local = local_id(c.server, id)
+    let uni = id & 2 != 0
+    if uni && local != sending { fail .Protocol }
+    for i in 0..c.streams.len() { if c.streams[i].id == id { return i } }
+    if retired(c, id) { fail .Closed }
+    if local != initiator { fail .Protocol }
+    let limit = if !local { c.advertised[id & 3] } else if uni { c.limits.uni_streams } else { c.limits.bidi_streams }
+    if id / 4 >= limit || id / 4 >= c.ceilings[id & 3] { fail .FlowControl }
+    let tx_limit = if uni { c.limits.uni } else if local { c.limits.bidi_remote } else { c.limits.bidi_local }
+    let index = c.streams.len()
+    c.streams.push(Stream { id, tx_limit })
+    index
+}
+
+priv fn queue(mut space: Space, move p: Pending) fails { Error } {
+    if p.data.len() > MTU - 21 || frame_count(space) >= FRAME_LIMIT || space.retired { fail .Limit }
+    space.pending.push_back(move p)
+}
+
+priv fn control(mut space: Space, kind: u64, fields: [u64]) fails { Error } {
+    queue(mut space, Pending { data: encoded(kind, fields, [])? })?
+}
+
+priv fn write_stream(mut c: Channels, mut space: Space, id: u64, data: [u8], fin: bool) fails { Error } {
+    let index = stream_index(mut c, id, true, true)?
+    let start = c.streams[index].sent
+    if c.streams[index].ended { fail .Closed }
+    if data.len() > WINDOW || start + data.len() > c.streams[index].tx_limit ||
+       c.sent + data.len() > c.limits.total { fail .FlowControl }
+    if frame_count(space) + std.num.max((data.len() + 1023) / 1024, 1) > APPLICATION_FRAMES { fail .Limit }
+    let p: u64 = 0
+    loop {
+        let end = std.num.min(data.len(), p + 1024)
+        let kind: u64 = if fin && end == data.len() { 15 } else { 14 }
+        let bytes = encoded(kind, [id, start + p, end - p], data[p..end])?
+        queue(mut space, Pending { data: bytes, stream: .Some(id), offset: start + p })?
+        c.streams[index].references += 1
+        p = end
+        if p == data.len() { break }
+    }
+    c.sent += data.len()
+    c.streams[index].sent += data.len()
+    c.streams[index].ended = fin
+}
+
+priv fn reset_sender(mut c: Channels, mut space: Space, id: u64, code: u64, keep: u64) fails { Error } {
+    let index = stream_index(mut c, id, true, true)?
+    let sent = c.streams[index].sent
+    if keep > sent || code > MAX_INT { fail .Invalid }
+    if c.streams[index].reset_at is .Some(prior) {
+        if keep >= prior { return }
+    }
+    let data = if c.limits.reset_at { encoded(0x24, [id, code, sent, keep], [])? }
+    else if keep == 0 { encoded(4, [id, code, sent], [])? }
+    else { fail .Unsupported }
+    queue(mut space, Pending { data, stream: .Some(id), reset: true })?
+    c.streams[index].references += 1
+    c.streams[index].ended = true
+    c.streams[index].reset_at = .Some(keep)
+}
+
+priv fn obsolete(c: Channels, p: Pending, now: u64) -> bool {
+    if p.expires > 0 && now >= p.expires { return true }
+    if p.reset { return false }
+    if p.stream is .Some(id) {
+        for stream in c.streams {
+            if stream.id == id {
+                if stream.reset_at is .Some(cut) { return p.offset >= cut }
+                return false
+            }
+        }
+    }
+    false
+}
+
+priv fn receive_stream(mut c: Channels, mut space: Space, f: Frame) fails { Error } {
+    if retired(c, f.id) { return check_closed(c, f)? }
+    let i = stream_index(mut c, f.id, false, false)?
+    let reset = f.kind == 4 || f.kind == 0x24
+    let end = f.offset + f.bytes.len()
+    let max = c.streams[i].rx_limit
+    let additional = std.num.max(end, c.streams[i].rx.highest) - c.streams[i].rx.highest
+    if end > max || additional > c.allowed - c.received { fail .FlowControl }
+    let was_done = c.streams[i].rx.delivered
+    let before = c.streams[i].rx.offset
+    let data: Vec<u8> = []
+    if reset {
+        reset_reader(mut c.streams[i].rx, end, f.keep, f.code)?
+    } else {
+        data = push_data(mut c.streams[i].rx, f.offset, f.bytes, f.fin, max)?
+    }
+    c.received += additional
+    if was_done { return }
+    let done = complete(c.streams[i].rx)
+    let position = c.streams[i].rx.offset
+    let reset_code = c.streams[i].rx.reset_code
+    let fin = done && reset_code.is_none()
+    if !data.is_empty() || fin {
+        event(mut c, Delivery { kind: .Stream, id: f.id, data, fin })?
+    }
+    if done {
+        c.streams[i].rx.delivered = true
+        c.streams[i].rx.parts.clear()
+        let final_size = c.streams[i].rx.highest
+        c.consumed += final_size - before
+        if reset_code is .Some(code) {
+            event(mut c, Delivery { kind: .Reset, id: f.id, code, final_size })?
+        }
+        retire_if_done(mut c, mut space, i)?
+    } else {
+        c.consumed += position - before
+        if position + STREAM_WINDOW / 2 >= max {
+            let limit = std.num.min(MAX_INT, position + STREAM_WINDOW)
+            control(mut space, 0x11, [f.id, limit])?
+            c.streams[i].rx_limit = limit
+        }
+    }
+    if c.consumed + WINDOW / 2 >= c.allowed {
+        c.allowed = std.num.min(MAX_INT, c.consumed + WINDOW)
+        control(mut space, 0x10, [c.allowed])?
+    }
+}
+
+priv fn credit(mut c: Channels, f: Frame) fails { Error } {
+    if f.kind == 0x10 { c.limits.total = std.num.max(f.offset, c.limits.total) }
+    else if f.kind == 0x11 {
+        if retired(c, f.id) {
+            if f.id & 2 != 0 && !local_id(c.server, f.id) { fail .Protocol }
+            return
+        }
+        let i = stream_index(mut c, f.id, true, false)?
+        c.streams[i].tx_limit = std.num.max(f.offset, c.streams[i].tx_limit)
+    } else if f.kind == 0x12 { c.limits.bidi_streams = std.num.max(f.offset, c.limits.bidi_streams) }
+    else if f.kind == 0x13 { c.limits.uni_streams = std.num.max(f.offset, c.limits.uni_streams) }
+}
+
+priv fn max_datagram(c: Channels, dst_len: u64) -> u64 {
+    // Final DATAGRAM omits LEN. Short header, four-byte PN and AEAD tag.
+    let frame_limit = std.num.min(c.limits.datagram, MTU - 21 - dst_len)
+    if frame_limit == 0 { 0 } else { frame_limit - 1 }
+}

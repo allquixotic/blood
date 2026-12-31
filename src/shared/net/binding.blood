@@ -1,0 +1,146 @@
+namespace ulnet
+
+priv const MAX_BYTES: u64 = 1048576
+priv const MAX_RECORDS: u64 = 2048
+
+/// Wire output is retained until the transport accepts it. Backpressure
+/// cannot lose a reliable message. Expired movement may be dropped.
+priv struct Batch {
+    wire: webtransport.Wire
+    deadline: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum OriginPolicy { Optional, Required }
+
+pub struct Binding {
+    pub session: webtransport.Session
+    priv backlog: std.VecDeque<Batch> = std.VecDeque.new<Batch>()
+    priv queued: u64 = 0
+    priv expired: u64 = 0
+    priv blocked: u64 = 0
+}
+
+pub fn Binding.over_quic(conn: ulquic.Connection, server: bool, authority: str, protocol: str = "",
+    profile: webtransport.Profile = .Auto, path: str = "/game", origin: str = "",
+    origin_policy: OriginPolicy = .Optional) -> Binding fails { webtransport.Error } {
+    let limits = conn.limits()
+    if !conn.ready() || !limits.reset_at || conn.datagram_limit() < 2 ||
+       limits.uni_streams < 3 || limits.bidi_streams < 1 { fail .Requirements }
+    let session = webtransport.Session.new(webtransport.Config {
+        server, h3: true, authority: authority.clone(), protocol: protocol.clone(),
+        profile, path: path.clone(), origin: origin.clone(), require_origin: origin_policy == .Required, reset_stream_at: limits.reset_at,
+        max_datagram: conn.datagram_limit()
+    })?
+    Binding { session }
+}
+
+pub fn Binding.over_tcp(tls: ulquic.Tls, server: bool, authority: str, protocol: str = "",
+    profile: webtransport.Profile = .Auto, path: str = "/game", origin: str = "",
+    origin_policy: OriginPolicy = .Optional) -> Binding fails { webtransport.Error } {
+    if !tls.ready() { fail .Requirements }
+    let session = webtransport.Session.new(webtransport.Config {
+        server, h3: false, authority: authority.clone(), protocol: protocol.clone(),
+        profile, path: path.clone(), origin: origin.clone(), require_origin: origin_policy == .Required, max_datagram: 1150
+    })?
+    Binding { session }
+}
+
+pub fn Binding.dropped(b: Binding) -> u64 { b.expired.saturating_add(b.blocked) }
+pub fn Binding.expired_datagrams(b: Binding) -> u64 { b.expired }
+pub fn Binding.blocked_datagrams(b: Binding) -> u64 { b.blocked }
+pub fn Binding.pending(b: Binding) -> bool { !b.backlog.is_empty() }
+pub fn Binding.queued_bytes(b: Binding) -> u64 { b.queued }
+pub fn Binding.queued_records(b: Binding) -> u64 { b.backlog.len() }
+
+/// Leave room for one game turn of ordered records and control frames.
+/// The caller should withhold new bulk writes while any record is pending.
+pub fn Binding.can_flush(b: Binding) -> bool {
+    b.queued <= MAX_BYTES - 131072 && b.backlog.len() <= MAX_RECORDS - 768
+}
+
+pub fn Binding.incoming(mut b: Binding, mut conn: ulquic.Connection) fails { webtransport.Error, ulquic.Error } {
+    for d in conn.take_events() {
+        match d.kind {
+            .Stream => b.session.receive(d.id, d.data, d.fin)?,
+            .Datagram => b.session.receive_datagram(d.data)?,
+            .Stop => b.session.receive_stop(d.id, d.code)?,
+            .Reset => b.session.receive_reset(d.id, d.code, d.final_size)?,
+            .Closed => fail ulquic.Error.Closed,
+        }
+    }
+}
+
+// A peer can advertise less stream credit than one WebTransport write.
+// Commit a prefix when possible. Never send FIN on an incomplete record.
+priv fn write_reliable(mut conn: ulquic.Connection, w: webtransport.Wire) -> u64 fails { ulquic.Error } {
+    match w.kind {
+        .Stream => {
+            let len = w.data.len()
+            loop {
+                conn.send(w.id, w.data.view_range(0, len), w.fin && len == w.data.len()) catch {
+                    ulquic.Error.FlowControl if len > 1 => { len /= 2; continue },
+                    _ => ?,
+                }
+                return len
+            }
+        },
+        .ResetAt => conn.reset(w.id, w.code, w.reliable_size)?,
+        .Stop => conn.stop(w.id, w.code)?,
+        .Datagram => fail .Protocol,
+    }
+    w.data.len()
+}
+
+pub fn Binding.outgoing(mut b: Binding, mut conn: ulquic.Connection, now: u64) fails { ulquic.Error } {
+    if now > std.u64.MAX - 250 { fail .Invalid }
+    let wires = b.session.take_output()
+    for w in wires {
+        if b.queued + w.data.len() > MAX_BYTES || b.backlog.len() >= MAX_RECORDS { fail .Limit }
+        b.queued += w.data.len()
+        let deadline = if w.expires_at == 0 { now + 250 } else { std.num.min(now + 250, w.expires_at) }
+        b.backlog.push_back(Batch { wire: w.clone(), deadline })
+    }
+    // Visit each record exactly once. A temporarily blocked reliable stream
+    // keeps its own FIFO, without delaying independent commands or datagrams.
+    let blocked: Set<u64> = Set.new()
+    let count = b.backlog.len()
+    for _ in 0..count {
+        let .Some(next) = b.backlog.pop_front() else { fail .Invalid }
+        let len = next.wire.data.len()
+        if next.wire.kind == .Datagram {
+            if now < next.deadline {
+                conn.datagram(next.wire.data, next.deadline) catch {
+                    ulquic.Error.Limit => b.blocked = b.blocked.saturating_add(1),
+                    ulquic.Error.Timeout => b.expired = b.expired.saturating_add(1),
+                    _ => ?,
+                }
+            } else { b.expired = b.expired.saturating_add(1) }
+            b.queued -= len
+            continue
+        }
+        let id = next.wire.id
+        if blocked.contains(id) { b.backlog.push_back(move next); continue }
+        let sent = write_reliable(mut conn, next.wire) catch {
+            ulquic.Error.FlowControl | ulquic.Error.Limit => {
+                let _ = blocked.insert(id)
+                b.backlog.push_back(move next)
+                continue
+            },
+            _ => ?,
+        }
+        b.queued -= sent
+        if sent < len {
+            let _ = blocked.insert(id)
+            next.wire.data = next.wire.data.slice(sent, len)
+            b.backlog.push_back(move next)
+        }
+    }
+}
+
+pub fn Binding.outgoing_tcp(mut b: Binding, mut tls: ulquic.Tls) needs { ulquic.TlsAbi } fails { ulquic.Error } {
+    for w in b.session.take_output() {
+        if w.kind != .Stream || w.id != 0 { fail .Protocol }
+        tls.send(w.data)?
+    }
+}

@@ -1,0 +1,126 @@
+/// Loopback-only WebTransport stream lifetime fixture.
+namespace ulstreampeer
+
+priv const PAGES: u64 = 640
+
+priv struct Transfer {
+    server: bool
+    sent: u64 = 0
+    received: u64 = 0
+    reading: Option<u64> = .None
+    writing: Option<u64> = .None
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    finish: u64 = 0
+}
+
+priv fn page(n: u64) -> Vec<u8> {
+    let data = Vec.filled<u8>(1024, (n % 251).to_u8())
+    data[0] = (n >> 8).to_u8()
+    data[1] = (n & 255).to_u8()
+    data
+}
+
+priv fn stream(mut x: Transfer, mut s: webtransport.Session, now: u64) -> bool
+    needs { std.sys.Stdio } fails { webtransport.Error, std.sys.IoError } {
+    for e in s.take_events() {
+        match e.kind {
+            .Connected => {
+                let .Some(n) = s.negotiated() else { fail webtransport.Error.Requirements }
+                if !n.unreliable || n.draft != 16 || !n.reset_stream_at { fail webtransport.Error.Requirements }
+                std.sys.Stdio.write_out("connected draft=${n.draft} uni=${n.peer_uni}\n")?
+            },
+            .Stream => {
+                if e.id & 2 == 0 || x.received >= PAGES { fail webtransport.Error.Protocol }
+                if x.reading.is_none() { x.reading = .Some(e.id) }
+                if x.reading != .Some(e.id) || x.data.len() + e.data.len() > 1024 { fail webtransport.Error.Protocol }
+                x.data.push_bytes(e.data)
+                if e.fin {
+                    x.received += 1
+                    if x.data.view_of().to_vec() != page(x.received) { fail webtransport.Error.Protocol }
+                    x.reading = .None
+                    x.data = std.bytes.Bytes.new()
+                }
+            },
+            .Closed => {
+                if x.sent != PAGES || x.received != PAGES { fail webtransport.Error.Closed }
+            },
+            _ => fail webtransport.Error.Protocol,
+        }
+    }
+    if x.sent == PAGES && x.received == PAGES {
+        if !x.server && x.finish == 0 {
+            s.close(0, "done")?
+            x.finish = now + 1000
+        }
+        return s.peer_closed() || (x.finish > 0 && now >= x.finish)
+    }
+    if !s.is_connected() { return false }
+    if (x.server && x.received == x.sent) || (!x.server && x.received != x.sent) { return false }
+    if x.writing.is_none() {
+        let id = s.open_stream(true) catch { webtransport.Error.Blocked => return false, _ => ? }
+        x.writing = .Some(id)
+    }
+    let .Some(id) = x.writing else { fail webtransport.Error.StreamState }
+    s.send(id, page(x.sent + 1), true) catch { webtransport.Error.Blocked => return false, _ => ? }
+    x.sent += 1
+    x.writing = .None
+    false
+}
+
+priv fn run(fd: std.os.Fd, addr: std.sys.SocketAddr, mut c: ulquic.Connection, authority: str, server: bool)
+    needs { ulquic.Aws, ulquic.TlsAbi, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll }
+    fails { ulquic.Error, std.sys.IoError, webtransport.Error } {
+    let deadline = ulnet.millis() + 45000
+    ulnet.handshake_udp(mut c, fd, addr, deadline)?
+    let b = ulnet.Binding.over_quic(c, server, authority)?
+    let first_limit = c.limits().uni_streams
+    let x = Transfer { server }
+    let report = ulnet.millis() + 3000
+    loop {
+        b.incoming(mut c) catch { ulquic.Error.Closed if x.received == PAGES && x.sent == PAGES => break, _ => ? }
+        let now = ulnet.millis()
+        if now > deadline { fail ulquic.Error.Timeout }
+        if now >= report {
+            let .Some(caps) = b.session.negotiated() else { fail webtransport.Error.Requirements }
+            std.sys.Stdio.write_out("progress sent=${x.sent} received=${x.received} session=${caps.peer_uni} data=${caps.peer_data} quic=${c.limits().uni_streams} pending=${b.pending()}
+")?
+            report = now + 5000
+        }
+        let done = stream(mut x, mut b.session, now)?
+        b.outgoing(mut c, now)?
+        ulnet.send_udp(mut c, fd, addr, now)?
+        if done { break }
+        ulnet.recv_udp(mut c, fd, addr, 2)?
+    }
+    if x.sent != PAGES || x.received != PAGES { fail ulquic.Error.Protocol }
+    std.sys.Stdio.write_out("passed sent=${x.sent} received=${x.received} initial=$first_limit limit=${c.limits().uni_streams} losses=${c.losses()} updates=${c.key_updates()}\n")?
+}
+
+pub fn main() fails { ulquic.Error, std.sys.IoError, webtransport.Error } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, ulquic.Aws, ulquic.TlsAbi } {
+        let a = std.os.args()
+        if a.len() != 3 || (a[0] != "client" && a[0] != "server") { fail ulquic.Error.Invalid }
+        let server = a[0] == "server"
+        let port = std.num.parse_u64(a[1]) catch { _ => fail ulquic.Error.Invalid }
+        if port == 0 || port > 65535 { fail ulquic.Error.Invalid }
+        let base = a[2].clone()
+        let id = ulquic.Identity { server, name: "localhost", chain: "$base/leaf.crt", key_file: "$base/leaf.key", trust: "$base/ca.crt" }
+        let addr = std.sys.SocketAddr.localhost(port.to_u16())
+        let authority = std.sys.Env.var("UL_NATIVE_AUTHORITY") ?? "localhost:$port"
+        let fd = std.sys.bind_udp(if server { addr } else { std.sys.SocketAddr.localhost(0) })?
+        defer std.sys.Net.close_quiet(move fd)
+        if server {
+            std.sys.Stdio.write_out("ready\n")?
+            if !ulnet.readable(fd, 10000)? { fail ulquic.Error.Timeout }
+            let buf = std.bytes.Bytes.new()
+            let info = std.sys.Net.recv_from(fd, mut buf, 65535)?
+            let c = ulquic.Connection.accept(id, buf.view_of(), ulnet.millis())?
+            defer c.destroy()
+            run(fd, info.addr, mut c, authority, true)?
+        } else {
+            let c = ulquic.Connection.connect(id, ulnet.millis())?
+            defer c.destroy()
+            run(fd, addr, mut c, authority, false)?
+        }
+    }
+}

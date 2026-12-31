@@ -1,0 +1,156 @@
+namespace ulquic
+
+test "startup probes use padded Initial after a pure ACK without server keys" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let c = Connection.connect(fixture(false), 0)?
+        defer c.destroy()
+        let s = Connection.accept(fixture(true), first_flight(mut c, 0)?, 0)?
+        defer s.destroy()
+        let _ = pump(mut c, mut s, 0)?
+        // Hold server data in the pacer while its ACK goes through.
+        let at: u64 = 0
+        for turn in 0..2 {
+            s.state.recovery.tokens = 0
+            s.state.recovery.refilled = at
+            let .Some(ack) = s.transmit(at)? else { fail Error.Invalid }
+            assert ack.len() < MTU && s.state.recovery.in_flight == 0
+            at += 10
+            c.receive(ack, at)?
+            assert !c.confirmed() && c.state.spaces[1].write.is_none()
+            assert c.state.recovery.in_flight == 0 && c.state.recovery.backoff == turn
+            at += pto(c.state.recovery, 0)
+            assert c.transmit(at - 1)?.is_none()
+            let due = c.transmit(at)?
+            assert due.is_some()
+            let .Some(packet) = due else { fail Error.Invalid }
+            assert packet.len() == MTU && inspect(packet, 8)?.level == .Initial
+            assert c.state.recovery.backoff == turn + 1 && c.transmit(at)?.is_none()
+            s.receive(packet, at)?
+            assert !s.state.validated && s.state.spaces[0].ack
+        }
+        let _ = settle(mut c, mut s, at + 1)?
+    }
+}
+
+test "startup probes prove address ownership at Handshake when no flight remains" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let c = Connection.connect(fixture(false), 0)?
+        defer c.destroy()
+        let s = Connection.accept(fixture(true), first_flight(mut c, 0)?, 0)?
+        defer s.destroy()
+        let _ = pump(mut c, mut s, 0)?
+        // Release ServerHello only. Its initial ACK covers ClientHello.
+        while !s.state.spaces[0].pending.is_empty() {
+            let flight = first_flight(mut s, 0)?
+            c.receive(flight, 10)?
+        }
+        assert c.state.spaces[1].write.is_some() && !c.confirmed()
+        assert pump(mut c, mut s, 10)? > 0
+        assert c.state.recovery.in_flight == 0 && !s.state.validated
+        let due = 10 + pto(c.state.recovery, 0)
+        assert c.transmit(due - 1)?.is_none()
+        let outgoing = c.transmit(due)?
+        assert outgoing.is_some()
+        let .Some(probe) = outgoing else { fail Error.Invalid }
+        assert inspect(probe, 8)?.level == .Handshake && c.transmit(due)?.is_none()
+        s.receive(probe, due)?
+        assert s.state.validated && s.state.spaces[1].ack
+        // An authenticated ACK of Handshake traffic ends the client's
+        // responsibility to unblock the server even before confirmation.
+        s.state.recovery.tokens = 0
+        s.state.recovery.refilled = due
+        let .Some(ack) = s.transmit(due)? else { fail Error.Invalid }
+        c.receive(ack, due + 10)?
+        assert c.state.spaces[1].largest_acked.is_some() && !c.confirmed()
+        assert c.state.recovery.in_flight == 0
+        let idle = due + 10 + 2 * pto(c.state.recovery, 0)
+        assert c.transmit(idle)?.is_none()
+        let now = settle(mut c, mut s, idle + 1)?
+        assert c.transmit(now + 1500)?.is_none()
+    }
+}
+
+test "startup backpressure suspends server protection and PTO until received credit" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let c = Connection.connect(fixture(false), 0)?
+        defer c.destroy()
+        let s = Connection.accept(fixture(true), first_flight(mut c, 0)?, 0)?
+        defer s.destroy()
+        let _ = pump(mut c, mut s, 0)?
+        while !s.state.spaces[0].pending.is_empty() {
+            c.receive(first_flight(mut s, 0)?, 10)?
+        }
+        let ack = first_flight(mut c, 10)?
+        assert !s.state.validated && !s.state.spaces[1].pending.is_empty()
+        // Model a flight ending one byte below the amplification ceiling.
+        let ceiling = 3 * s.state.received
+        s.state.sent = ceiling - 1
+        let initial = s.state.spaces[0].protected
+        let handshake = s.state.spaces[1].protected
+        let outstanding = s.state.recovery.in_flight
+        for i in 0..32 {
+            assert s.transmit(i * 50)?.is_none()
+            assert s.state.spaces[0].protected == initial && s.state.spaces[0].next == initial
+            assert s.state.spaces[1].protected == handshake && s.state.spaces[1].next == handshake
+            assert s.state.sent == ceiling - 1 && s.state.recovery.in_flight == outstanding
+            assert s.state.spaces[0].pending.is_empty() && s.state.recovery.backoff == 0
+        }
+        s.receive(ack, 1600)?
+        let .Some(resumed) = s.transmit(1600)? else { fail Error.Invalid }
+        assert inspect(resumed, 8)?.level == .Handshake
+        assert s.state.sent == ceiling - 1 + resumed.len() && s.state.sent <= 3 * s.state.received
+        c.receive(resumed, 1600)?
+        let _ = settle(mut c, mut s, 1600)?
+    }
+}
+
+test "startup ACK fits when a full Initial would exceed the server allowance" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let c = Connection.connect(fixture(false), 0)?
+        defer c.destroy()
+        let s = Connection.accept(fixture(true), first_flight(mut c, 0)?, 0)?
+        defer s.destroy()
+        let _ = pump(mut c, mut s, 0)?
+        let queued = s.state.spaces[0].pending.len()
+        assert queued > 0 && s.state.spaces[0].ack
+        let ceiling = 3 * s.state.received
+        s.state.sent = ceiling - 256
+        let .Some(ack) = s.transmit(0)? else { fail Error.Invalid }
+        assert ack.len() < 256 && s.state.sent == ceiling - 256 + ack.len()
+        assert s.state.spaces[0].pending.len() == queued && !s.state.spaces[0].ack
+        assert s.state.recovery.in_flight == 0
+        c.receive(ack, 10)?
+        assert c.state.recovery.in_flight == 0
+        let due = 10 + pto(c.state.recovery, 0)
+        s.receive(first_flight(mut c, due)?, due)?
+        assert s.state.received * 3 >= s.state.sent + MTU
+        let _ = settle(mut c, mut s, due)?
+    }
+}
+
+test "startup credit immediately permits an overdue probe on a duplicated datagram" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let c = Connection.connect(fixture(false), 0)?
+        defer c.destroy()
+        let first = first_flight(mut c, 0)?
+        let s = Connection.accept(fixture(true), first, 0)?
+        defer s.destroy()
+        let _ = pump(mut c, mut s, 0)?
+        let lost = first_flight(mut s, 0)?
+        let due = pto(s.state.recovery, 0)
+        s.state.sent = 3 * s.state.received
+        assert s.transmit(due)?.is_none()
+        assert s.state.spaces[0].credit_blocked && s.state.recovery.backoff == 0
+
+        // Duplication contributes credit on the matched path, without
+        // advancing the TLS handshake or acknowledging the lost flight.
+        let old = s.state.received
+        s.receive(first, due + 10)?
+        assert !s.state.spaces[0].credit_blocked && s.state.received == old + first.len()
+        let retry = first_flight(mut s, due + 10)?
+        assert retry != lost && s.state.recovery.backoff == 1
+        assert s.state.sent == old * 3 + retry.len() && s.state.sent <= s.state.received * 3
+        c.receive(retry, due + 10)?
+        let _ = settle(mut c, mut s, due + 10)?
+    }
+}

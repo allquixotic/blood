@@ -1,0 +1,15 @@
+# Test fixtures only, installed as prebuilt wheels. No Python in shipped code.
+aioquic==1.10.0
+attrs==26.1.0
+certifi==2026.11.20
+cffi==2.1.1
+cryptography==51.0.1
+h2==4.4.1
+hpack==4.2.0
+hyperframe==6.2.1
+pycparser==3.12
+pylsqpack==1.2.1
+pyopenssl==26.5.1
+pywebtransport==0.24.1
+service-identity==26.1.0
+typing-extensions==4.16.0

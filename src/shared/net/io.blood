@@ -1,0 +1,84 @@
+namespace ulnet
+
+pub fn millis() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+/// Wait on a single socket without changing the process signal mask, consuming
+/// a game tick or busy-spinning. Used by connecting clients and the local driver.
+pub fn readable(fd: std.os.Fd, timeout: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    errdefer close_poller(mut poller)
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let n = std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min(timeout, 60000) * 1000000))?
+    std.sys.Poll.close(mut poller)?
+    n != 0
+}
+
+priv fn close_poller(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    let status = try std.sys.Poll.close(mut poller)
+    if status.is_err() { return }
+}
+
+pub fn send_udp(mut c: ulquic.Connection, fd: std.os.Fd, addr: std.sys.SocketAddr, now: u64)
+    needs { ulquic.Aws, std.sys.Net } fails { std.sys.IoError, ulquic.Error } {
+    while c.transmit(now)? is .Some(datagram) {
+        if std.sys.Net.send_to(fd, addr, datagram)? != datagram.len() { fail ulquic.Error.Invalid }
+    }
+}
+
+pub fn recv_udp(mut c: ulquic.Connection, fd: std.os.Fd, addr: std.sys.SocketAddr, timeout_ms: u64)
+    needs { ulquic.Aws, ulquic.TlsAbi, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, ulquic.Error } {
+    if !readable(fd, timeout_ms)? { return }
+    let buf = std.bytes.Bytes.new()
+    let info = std.sys.Net.recv_from(fd, mut buf, 65535)?
+    if info.addr == addr && info.len > 0 { c.receive(buf.view_of(), millis())? }
+}
+
+pub fn handshake_udp(mut c: ulquic.Connection, fd: std.os.Fd, addr: std.sys.SocketAddr, deadline: u64)
+    needs { ulquic.Aws, ulquic.TlsAbi, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, ulquic.Error } {
+    while !c.ready() {
+        let now = millis()
+        if now >= deadline { fail ulquic.Error.Timeout }
+        send_udp(mut c, fd, addr, now)?
+        recv_udp(mut c, fd, addr, 10)?
+    }
+    send_udp(mut c, fd, addr, millis())?
+}
+
+pub fn send_tcp(mut tls: ulquic.Tls, fd: std.os.Fd)
+    needs { ulquic.TlsAbi, std.sys.Net } fails { std.sys.IoError, ulquic.Error } {
+    let output = tls.take_output()?
+    if !output.is_empty() { std.sys.Net.send(fd, output)? }
+}
+
+pub fn recv_tcp(mut tls: ulquic.Tls, fd: std.os.Fd, timeout_ms: u64) -> Vec<u8>
+    needs { ulquic.TlsAbi, std.sys.Net, std.sys.Poll } fails { std.sys.IoError, ulquic.Error } {
+    if !readable(fd, timeout_ms)? { return [] }
+    let bytes = std.bytes.Bytes.new()
+    if std.sys.Net.recv_upto(fd, mut bytes, 65536)? == 0 { fail ulquic.Error.Closed }
+    tls.receive(bytes.view_of())?
+}
+
+pub fn handshake_tcp(mut tls: ulquic.Tls, fd: std.os.Fd, deadline: u64) -> Vec<u8>
+    needs { ulquic.TlsAbi, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, ulquic.Error } {
+    let _ = tls.receive([])?
+    let preface: Vec<u8> = []
+    while !tls.ready() {
+        if millis() >= deadline { fail ulquic.Error.Timeout }
+        send_tcp(mut tls, fd)?
+        preface = recv_tcp(mut tls, fd, 20)?
+    }
+    send_tcp(mut tls, fd)?
+    preface
+}
+
+/// Send close_notify and drain the peer's outstanding records. Returning
+/// immediately after HTTP END_STREAM can reset a TCP peer still writing.
+pub fn finish_tcp(mut tls: ulquic.Tls, fd: std.os.Fd, deadline: u64)
+    needs { ulquic.TlsAbi, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError, ulquic.Error } {
+    tls.finish()?
+    send_tcp(mut tls, fd)?
+    while tls.ready() && millis() < deadline {
+        let _ = recv_tcp(mut tls, fd, 25) catch { ulquic.Error.Closed => return, _ => ? }
+    }
+}

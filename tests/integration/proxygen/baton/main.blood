@@ -1,0 +1,215 @@
+/// Loopback responder for meta/proxygen v2026.12.28.00's DeviousBaton samples.
+/// Protocol adapted from DeviousBaton.cpp. See ../LICENSE.
+/// Copyright (c) Meta Platforms, Inc. and affiliates.
+namespace wtbaton
+
+priv struct Exchange {
+    server: bool
+    deadline: u64
+    hq_h2: bool
+    profile: webtransport.Profile
+    path: str
+    protocol: str
+    expected: u64
+    id: u64 = 0
+    partial: Vec<u8> = []
+    received: u64 = 0
+    packets: u64 = 0
+    sent: u64 = 0
+    terminal: bool = false
+}
+
+// The single-baton run starts at 242. A stream carries a two-byte varint
+// for 2,000 padding bytes followed by an 8-bit counter. A DATAGRAM uses
+// 1,000 bytes of identical padding. Verify the entire message each time.
+priv fn message(value: u64, datagram: bool) -> Vec<u8> {
+    let len: u64 = if datagram { 1000 } else { 2000 }
+    let data = Vec.filled<u8>(len + 3, 97)
+    data[0] = (64 + len / 256).to_u8()
+    data[1] = (len % 256).to_u8()
+    data[len + 2] = (value % 256).to_u8()
+    data
+}
+
+priv fn answer(mut x: Exchange, mut s: webtransport.Session) fails { webtransport.Error } {
+    let value = x.expected
+    if x.partial != message(value, false) { fail .Protocol }
+    x.partial.clear()
+    x.received += 1
+    x.expected += 2
+    if value % 7 == (if x.server { 0 } else { 1 }) && value != 256 {
+        let pkt = message(value, true)
+        s.datagram(pkt.view_of())?
+        x.sent += 1
+    }
+    if value == 256 {
+        x.terminal = true
+        s.close(0, "")?
+        return
+    }
+    let uni = (x.id & 2) != 0
+    let local = (x.id & 1) == (if x.server { 1 } else { 0 })
+    let id = if uni { s.open_stream(false)? } else if local { s.open_stream(true)? } else { x.id }
+    let reply = message(value + 1, false)
+    s.send(id, reply.view_of(), true)?
+    if value == 255 { x.terminal = true }
+}
+
+priv fn step(mut x: Exchange, mut s: webtransport.Session) -> bool
+    needs { std.sys.Stdio } fails { webtransport.Error, std.sys.IoError } {
+    for e in s.take_events() {
+        match e.kind {
+            .Connected => {
+                let .Some(n) = s.negotiated() else { fail webtransport.Error.Requirements }
+                if n.profile != (if x.profile == .Proxygen { webtransport.Profile.Proxygen } else { webtransport.Profile.Previous }) {
+                    fail webtransport.Error.Requirements
+                }
+                std.sys.Stdio.write_out("connected draft=${n.draft} unreliable=${n.unreliable}\n")?
+                if x.server {
+                    let first = s.open_stream(true)?
+                    let bytes = message(242, false)
+                    s.send(first, bytes.view_of(), true)?
+                }
+            },
+            .Stream => {
+                if x.terminal { fail webtransport.Error.Protocol }
+                if x.partial.is_empty() { x.id = e.id }
+                if x.id != e.id || e.data.len() + x.partial.len() > 2003 { fail webtransport.Error.Protocol }
+                x.partial.push_bytes(e.data.view_of())
+                if e.fin { answer(mut x, mut s)? }
+            },
+            .Datagram => {
+                let expected = message(if x.server { 246 } else { 245 }, true)
+                // HQ's non-coroutine H2 sample wraps outbound datagrams twice.
+                // Only this endpoint expects an inner 0x00 capsule, length 1003.
+                if x.hq_h2 {
+                    let wrapped = b"\x00\x43\xeb".to_vec()
+                    wrapped.push_bytes(expected.view_of())
+                    if e.data != wrapped { fail webtransport.Error.Protocol }
+                } else if e.data != expected { fail webtransport.Error.Protocol }
+                x.packets += 1
+            },
+            .Drain => {},
+            .Closed => { if !x.terminal || e.code != 0 { fail webtransport.Error.Protocol } },
+            .Rejected => {
+                std.sys.Stdio.write_out("CONNECT rejected ${e.code}\n")?
+                fail webtransport.Error.Requirements
+            },
+            .Reset | .Stop => fail webtransport.Error.StreamState,
+        }
+    }
+    x.terminal && (!x.server || s.peer_closed())
+}
+
+priv fn udp(fd: std.os.Fd, addr: std.sys.SocketAddr, mut c: ulquic.Connection, authority: str, mut x: Exchange)
+    needs { ulquic.Aws, ulquic.TlsAbi, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll }
+    fails { ulquic.Error, std.sys.IoError, webtransport.Error } {
+    ulnet.handshake_udp(mut c, fd, addr, x.deadline)?
+    let b = ulnet.Binding.over_quic(c, x.server, authority, x.protocol, x.profile, x.path)?
+    while ulnet.millis() < x.deadline {
+        b.incoming(mut c)?
+        let stop = step(mut x, mut b.session)?
+        let now = ulnet.millis()
+        b.outgoing(mut c, now)?
+        ulnet.send_udp(mut c, fd, addr, now)?
+        if stop {
+            // Respond to the peer's final CONNECT close before closing the H3
+            // connection. Otherwise the client reports a loss timeout on exit.
+            if x.server && c.ready() {
+                c.close(0x100)?
+                ulnet.send_udp(mut c, fd, addr, ulnet.millis())?
+            }
+            return
+        }
+        ulnet.recv_udp(mut c, fd, addr, 10)?
+    }
+    fail ulquic.Error.Timeout
+}
+
+priv fn tcp(fd: std.os.Fd, id: ulquic.Identity, authority: str, mut x: Exchange)
+    needs { ulquic.TlsAbi, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs }
+    fails { ulquic.Error, std.sys.IoError, webtransport.Error } {
+    let tls = ulquic.Tls.new(id, false, [])?
+    defer tls.destroy()
+    let preface = ulnet.handshake_tcp(mut tls, fd, x.deadline)?
+    let b = ulnet.Binding.over_tcp(tls, x.server, authority, x.protocol, x.profile, x.path)?
+    if !preface.is_empty() { b.session.receive(0, preface, false)? }
+    while ulnet.millis() < x.deadline {
+        let stop = step(mut x, mut b.session)?
+        b.outgoing_tcp(mut tls)?
+        ulnet.send_tcp(mut tls, fd)?
+        if stop { return }
+        let packet = ulnet.recv_tcp(mut tls, fd, 10)?
+        if !packet.is_empty() { b.session.receive(0, packet, false)? }
+        if !tls.ready() && !b.session.peer_fin() { fail ulquic.Error.Closed }
+    }
+    fail ulquic.Error.Timeout
+}
+
+pub fn main() fails { ulquic.Error, std.sys.IoError, webtransport.Error } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, ulquic.Aws, ulquic.TlsAbi } {
+        let a = std.os.args()
+        if a.len() != 5 || (a[0] != "h2" && a[0] != "h3") || (a[1] != "server" && a[1] != "client") ||
+           (a[4] != "proxygen" && a[4] != "control" && !(a[4] == "hq" && a[1] == "client")) { fail ulquic.Error.Invalid }
+        let server = a[1] == "server"
+        let prox = a[4] == "proxygen"
+        let port = std.num.parse_u64(a[2]) catch { _ => fail ulquic.Error.Invalid }
+        if port == 0 || port > 65535 { fail ulquic.Error.Invalid }
+        let addr = std.sys.SocketAddr.localhost(port.to_u16())
+        let base = a[3].clone()
+        let path = std.sys.Env.var("BATON_PATH") ?? "/webtransport/devious-baton?baton=242&count=1&version=0"
+        let x = Exchange {
+            server, hq_h2: a[4] == "hq" && a[0] == "h2", deadline: ulnet.millis() + 14000,
+            path, expected: if server { 243 } else { 242 },
+            protocol: if server && prox { "" } else { "deviousbaton-01" },
+            profile: if !server { .Auto } else if a[0] == "h3" && prox { .Proxygen } else { .Previous }
+        }
+        let id = ulquic.Identity { server, name: "localhost", chain: "$base/leaf.crt", key_file: "$base/leaf.key", trust: "$base/ca.crt" }
+        let authority = if prox && server { "127.0.0.1:$port" } else { "localhost:$port" }
+        if a[0] == "h3" {
+            let fd = std.sys.bind_udp(if server { addr } else { std.sys.SocketAddr.localhost(0) })?
+            defer std.sys.Net.close_quiet(move fd)
+            if server {
+                std.sys.Stdio.write_out("ready\n")?
+                if !ulnet.readable(fd, 10000)? { fail ulquic.Error.Timeout }
+                let buf = std.bytes.Bytes.new()
+                let info = std.sys.Net.recv_from(fd, mut buf, 65535)?
+                let c = ulquic.Connection.accept(id, buf.view_of(), ulnet.millis()) catch {
+                    ulquic.Error.Unsupported => {
+                        if ulquic.version_reply(buf.view_of())? is .Some(reply) {
+                            let _ = std.sys.Net.send_to(fd, info.addr, reply)?
+                        }
+                        if info.len >= 5 {
+                            let version = std.bytes.load_u32_be(buf.view_of(), 1)
+                            std.sys.Stdio.write_out("unsupported QUIC version $version\n")?
+                        }
+                        fail ulquic.Error.Unsupported
+                    },
+                    _ => ?,
+                }
+                defer c.destroy()
+                udp(fd, info.addr, mut c, authority, mut x)?
+            } else {
+                let c = ulquic.Connection.connect(id, ulnet.millis())?
+                defer c.destroy()
+                udp(fd, addr, mut c, authority, mut x)?
+            }
+        } else if server {
+            let listen = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listen)
+            std.sys.Stdio.write_out("ready\n")?
+            if !ulnet.readable(listen, 10000)? { fail ulquic.Error.Timeout }
+            let fd = std.sys.Net.accept(listen)?
+            defer std.sys.Net.close_quiet(move fd)
+            tcp(fd, id, authority, mut x)?
+        } else {
+            let fd = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            tcp(fd, id, authority, mut x)?
+        }
+        if x.packets != 1 || x.sent != 1 || x.received != (if server { 7 } else { 8 }) || !x.terminal {
+            fail ulquic.Error.Protocol
+        }
+        std.sys.Stdio.write_out("PASS baton messages=${x.received} datagrams=${x.packets} sent=${x.sent}\n")?
+    }
+}

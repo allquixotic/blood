@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""Run one private, incremental Blood workspace per selected package."""
+import fcntl
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+root = Path(__file__).resolve().parents[1]
+os.chdir(root)
+if len(sys.argv) < 3:
+    sys.exit("usage: tools/blood PACKAGE|all VERB [ARGS...]")
+worker, *args = sys.argv[1:]
+if not re.fullmatch("[a-z][a-z0-9_]*", worker):
+    sys.exit("invalid workspace name")
+sdk = root / "build/tools/blood"
+if not sdk.is_file():
+    sys.exit("run tools/setup.sh")
+group = os.environ.get("UL_WORK_SET", "")
+if group and not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", group):
+    sys.exit("invalid workspace group")
+base = root / "build/work" / group / worker
+stage = base / "stage"
+for d in (stage, base/"tmp", base/"out", root/"build/slots"):
+    d.mkdir(parents=True, exist_ok=True)
+lock = (base / "lock").open("a")
+fcntl.flock(lock, fcntl.LOCK_EX)
+if not (stage/".git").is_dir():
+    subprocess.run(["git","init","-q",stage],check=True)
+os.environ.update(CC=str(root/"tools/ftlc"), CXX=str(root/"tools/ftlc"),
+                  BLOOD_DB=str(base/"db"), BLOOD_PKG_CACHE=str(base/"packages"),
+                  BLOOD_PKG_OFFICIAL_REPO=str(root/"upstream-blood"),
+                  BLOOD_OBJ_CACHE=str(base/"objects"), TMPDIR=str(base/"tmp"),
+                  XDG_CACHE_HOME=str(base/"cache"), UL_OUT=str(base/"out"),
+                  BLOOD_TOOLCHAIN="local")
+paths = {
+    "ulnet":"shared/net", "nativepeer":"../tests/integration/network/native",
+    "mspeer":"../tests/integration/msquic/blood",
+    "wtbaton":"../tests/integration/proxygen/baton",
+    "wtpeer":"../tests/integration/webtransport/peer",
+    "ulstreampeer":"../tests/integration/wire/long",
+    "webtransport":"shared/webtransport", "ulquic":"shared/quic",
+}
+candidate = Path(os.environ.get("UL_CANDIDATE", root)).resolve()
+needed = set()
+deps = set()
+def source_tree(name):
+    # Read only explicit handed-off snapshots during parallel integration.
+    if candidate != root:
+        return candidate
+    return Path(os.environ.get("UL_SNAPSHOT_" + name.upper(), root))
+def add_package(name):
+    if name in needed:
+        return
+    if name not in paths:
+        sys.exit(f"unknown package {name}")
+    needed.add(name)
+    manifest = source_tree(name)/"src"/paths[name]/"package.blood"
+    text = manifest.read_text()
+    for dep in re.findall(r'Dep\s*\{\s*name:\s*"([^"]+)"', text):
+        deps.add(dep)
+        if dep in paths:
+            add_package(dep)
+
+for name in paths if worker == "all" else [worker]:
+    if worker != "all" or (source_tree(name)/"src"/paths[name]/"package.blood").exists():
+        add_package(name)
+if not needed:
+    sys.exit("no packages selected")
+staged = set()
+def copy(src, dst):
+    if not src.is_file() or src.is_symlink():
+        sys.exit(f"expected regular file: {src}")
+    staged.add(dst)
+    if not dst.exists() or src.read_bytes() != dst.read_bytes():
+        dst.parent.mkdir(parents=True,exist_ok=True)
+        shutil.copyfile(src, dst)
+
+workspace = (candidate/"workspace.blood").read_text()
+target = stage/"workspace.blood"
+staged.add(target)
+if not target.is_file() or target.read_text() != workspace:
+    target.write_text(workspace)
+for name in sorted(needed):
+    dst = stage/"src"/name
+    cases = dst/"tests"
+    for source, target in ((source_tree(name)/"src"/paths[name],dst), (source_tree(name)/"tests"/name,cases)):
+        if target == cases and (
+            args[0] == "build" or
+            (os.environ.get("UL_PRODUCT_ONLY") == "1" and args[0] in ("check", "lint"))
+        ):
+            continue
+        for p in source.rglob("*"):
+            if p.suffix in {".blood",".h",".c",".rs",".m",".a",".ico"}:
+                copy(p,target/p.relative_to(source))
+for p in (stage/"src").rglob("*"):
+    if p.is_file() and p not in staged and p.parent != stage/"src/ulquic/vendor/lib":
+        p.unlink()
+os.chdir(stage)
+# Keep the machine responsive. OS locks unwind on exit, even if a worker is killed.
+# macOS can inherit priority 20 from nice(1). Calling nice(3) again
+# then attempts to raise priority to 19, which an unprivileged job cannot do.
+if os.getpriority(os.PRIO_PROCESS, 0) < 8:
+    os.nice(8)
+cores = os.cpu_count() or 1
+if args[:1] == ["map"] or args[:2] == ["pkg", "search"]:
+    # Reading SDK metadata does not invoke LLVM.
+    os.environ.update(BLOOD_JOBS="1", BLOOD_THREADS="1")
+    sys.exit(subprocess.run([sdk,*args]).returncode)
+start = time.monotonic()
+# Serialize admission only. A worker doing many short incremental checks
+# must not repeatedly leapfrog an already queued compile or test.
+gate = (root/"build/slots/queue").open("a")
+fcntl.flock(gate, fcntl.LOCK_EX)
+while True:
+    load = os.getloadavg()[0]
+    # A lower per-job cap must not admit more compilers at high load.
+    # In particular, other workers may already be in their LLVM phase.
+    jobs = min(cores, 1 if load > cores*1.75 else 2 if load > cores*1.25 else 4)
+    slots = max(1, min(cores//jobs, 1 if load > cores*1.75 else
+                       2 if load > cores*1.5 else 3 if load > cores else 4))
+    if slots == 1:
+        # A previous job may hold any of the former four slots. Enter
+        # exclusive mode only after every one has finished.
+        draining = []
+        for n in range(1, 4):
+            other = (root/"build/slots"/str(n)).open("a")
+            try:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                other.close()
+                break
+            draining.append(other)
+        for other in draining:
+            other.close()
+        if len(draining) < 3:
+            time.sleep(.25)
+            continue
+    for i in range(slots):
+        slot = (root/"build/slots"/str(i)).open("a")
+        try:
+            fcntl.flock(slot,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            slot.close()
+            continue
+        break
+    else:
+        time.sleep(.25)
+        continue
+    break
+gate.close()
+os.environ.update(BLOOD_JOBS=str(jobs),BLOOD_THREADS=str(jobs))
+def run(cmd):
+    return subprocess.run(cmd, pass_fds=(lock.fileno(),slot.fileno())).returncode
+
+active = time.monotonic()
+def log(event):
+    with (root/"build/slots/history.tsv").open("a") as f:
+        print(int(time.time()),worker,args[0],event,i,jobs,round(os.getloadavg()[0],1),
+              round(active-start,2),round(time.monotonic()-active,2),sep="\t",file=f)
+log("begin")
+try:
+    if "ulquic" in needed:
+        if args[0] == "test":
+            os.environ["UL_TEST_PKI"]=str(base/"pki")
+            if run([root/"tools/test-pki.sh",base/"pki"]):
+                sys.exit(1)
+        if run([root/"tools/build-callbacks.sh",stage/"src/ulquic",root/"build/rust"]):
+            sys.exit(1)
+    if args[0] not in {"guide","pkg","--help","--version"}:
+        import hashlib
+        digest = hashlib.sha256()
+        for p in sorted(staged):
+            if p.name in {"package.blood","workspace.blood"}:
+                digest.update(p.read_bytes())
+        signature = base/"locked"
+        manifest_key = digest.hexdigest()
+        if not signature.exists() or signature.read_text() != manifest_key or not (stage/"package.lock").exists():
+            # The SDK validates an existing dependency graph before doing
+            # a lock. Only discard this worker's derived lock, never a
+            # source package lock, after a manifest or grant change.
+            (stage/"package.lock").unlink(missing_ok=True)
+            if run([sdk,"pkg","lock"]):
+                sys.exit(1)
+            signature.write_text(manifest_key)
+    sys.exit(run([sdk,*args]))
+finally:
+    log("end")

@@ -1,0 +1,122 @@
+namespace ulquic
+
+// RFC 9001 §6. Keep the next read key ready before examining incoming
+// packets. The header protection key never changes during key updates.
+priv const UPDATE_AFTER: u64 = 100000
+priv const PROTECTION_BUDGET: u64 = 1u64 << 22
+priv const FAILURE_BUDGET: u64 = 1u64 << 20
+
+priv struct Epoch {
+    number: u64 = 0
+    phase: bool = false
+    write_first: u64 = 0
+    read_first: Option<u64> = .None
+    read_last: Option<u64> = .None
+    prior_last: Option<u64> = .None
+    previous: Option<Keys> = .None
+    next: Option<Keys> = .None
+    discard_at: Option<u64> = .None
+    acknowledged: Option<u64> = .None
+    sent_ack: bool = false
+}
+
+priv fn forget(mut value: Option<Keys>) {
+    if value.take() is .Some(k) { clear_keys(mut k) }
+}
+
+priv fn advance_key(k: Keys) -> Keys needs { Aws } fails { Error } {
+    let n = k.future.len()
+    if n != (if k.suite == .Aes256 { 48 } else { 32 }) { fail .Invalid }
+    let key = expand_label(k.future, "quic key", k.key.len())?
+    errdefer wipe_bytes(mut key)
+    let iv = expand_label(k.future, "quic iv", 12)?
+    errdefer wipe_bytes(mut iv)
+    let future = expand_label(k.future, "quic ku", n)?
+    Keys { suite: k.suite, key: move key, iv: move iv, hp: k.hp.clone(), future: move future }
+}
+
+priv fn retention(e: Engine) -> u64 {
+    3 * (e.recovery.smoothed + std.num.max(4 * e.recovery.deviation, 1) + e.channels.limits.ack_delay)
+}
+
+priv fn can_update(e: Engine) -> bool {
+    if !e.confirmed || !e.established || e.closed || e.closing { return false }
+    if e.epoch.number == 0 { return true }
+    let .Some(confirmed) = e.epoch.acknowledged else { return false }
+    // A unidirectional sender may receive only ACK frames. Its peer has
+    // confirmed the current phase even if no reverse ACK was needed.
+    e.last >= confirmed + retention(e)
+}
+
+// Called for a local update or only *after* a packet authenticates using
+// the precomputed next read key. Replies (including ACKs) switch together.
+priv fn rotate(mut e: Engine) needs { Aws } fails { Error } {
+    let .Some(current_write) = e.spaces[2].write else { fail .Invalid }
+    let .Some(next_read) = e.epoch.next else { fail .Invalid }
+    let write = advance_key(current_write)?
+    errdefer clear_keys(mut write)
+    let subsequent = advance_key(next_read)?
+    let .Some(read) = e.epoch.next.take() else { fail .Invalid }
+    wipe_bytes(mut read.future)
+    forget(mut e.epoch.previous)
+    e.epoch.previous = e.spaces[2].read.take()
+    e.spaces[2].read = .Some(move read)
+    e.epoch.next = .Some(move subsequent)
+    forget(mut e.spaces[2].write)
+    e.spaces[2].write = .Some(move write)
+    e.spaces[2].protected = 0
+    e.epoch.number += 1
+    e.epoch.phase = !e.epoch.phase
+    e.epoch.write_first = e.spaces[2].next
+    e.epoch.prior_last = e.epoch.read_last
+    e.epoch.read_first = .None
+    e.epoch.read_last = .None
+    e.epoch.discard_at = .None
+    e.epoch.acknowledged = .None
+    e.epoch.sent_ack = false
+}
+
+priv fn expire_keys(mut e: Engine) {
+    if e.epoch.discard_at is .Some(at) {
+        if e.last >= at {
+            forget(mut e.epoch.previous)
+            e.epoch.discard_at = .None
+        }
+    }
+}
+
+priv fn open_application(mut e: Engine, h: Header, packet: [u8]) -> Plain needs { Aws } fails { Error } {
+    let .Some(read) = e.spaces[2].read else { fail .Discard }
+    let header = unmask(read, packet, h, e.spaces[2].received.expected)?
+    let prior = e.epoch.previous.is_some() &&
+        (e.epoch.read_first.is_none() || header.number < (e.epoch.read_first ?? 0))
+    let plain = if header.phase == e.epoch.phase {
+        authenticate(read, packet, h, header)?
+    } else if prior {
+        let .Some(old) = e.epoch.previous else { fail .Invalid }
+        let late = authenticate(old, packet, h, header)?
+        e.epoch.prior_last = .Some(std.num.max(e.epoch.prior_last ?? 0, late.number))
+        return late
+    } else {
+        let .Some(next) = e.epoch.next else { fail .Invalid }
+        let updated = authenticate(next, packet, h, header)?
+        if e.epoch.number > 0 && !e.epoch.sent_ack { fail .Protocol }
+        if e.epoch.read_last is .Some(last) { if updated.number <= last { fail .Protocol } }
+        rotate(mut e)?
+        updated
+    }
+    if e.epoch.prior_last is .Some(last) { if plain.number <= last { fail .Protocol } }
+    if e.epoch.read_first.is_none() && e.epoch.previous.is_some() {
+        e.epoch.discard_at = .Some(e.last + retention(e))
+    }
+    e.epoch.read_first = .Some(std.num.min(e.epoch.read_first ?? plain.number, plain.number))
+    e.epoch.read_last = .Some(std.num.max(e.epoch.read_last ?? 0, plain.number))
+    plain
+}
+
+priv fn unprotect(mut e: Engine, h: Header, packet: [u8]) -> Plain needs { Aws } fails { Error } {
+    if h.level == .Application { return open_application(mut e, h, packet)? }
+    let i = space_id(h.level)
+    let .Some(read) = e.spaces[i].read else { fail .Discard }
+    open_packet(read, packet, h, e.spaces[i].received.expected)?
+}

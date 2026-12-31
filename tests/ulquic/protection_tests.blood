@@ -1,0 +1,49 @@
+namespace ulquic
+
+test "RFC 9001 A.1 v1 initial directional keys" {
+    provide { Aws } {
+        let dcid = std.enc.hex_decode_vec("8394c8f03e515708")?
+        let client = initial_keys(dcid, false)?
+        let server = initial_keys(dcid, true)?
+        assert std.enc.hex_str(client.key) == "1f369613dd76d5467730efcbe3b1a22d"
+        assert std.enc.hex_str(client.iv) == "fa044b2f42a3fd3b46fb255c"
+        assert std.enc.hex_str(client.hp) == "9f50449e04a0e810283a1e9933adedd2"
+        assert std.enc.hex_str(server.key) == "cf3a5331653c364c88f0f379b6067e37"
+        assert std.enc.hex_str(server.iv) == "0ac1493ca1905853b0bba03e"
+        assert std.enc.hex_str(server.hp) == "c206b8d9b9f0f37644430b490eeaa314"
+        let sample = std.enc.hex_decode_vec("d1b1c98dd7689fb8ec11d242b123dc9b")?
+        assert std.enc.hex_str(header_mask(client, sample)?) == "437b9aec36"
+        clear_keys(mut client)
+        clear_keys(mut server)
+        assert client.iv.len() == 0
+    }
+}
+
+test "RFC 9001 A.5 ChaCha20 short packet, header protection and authentication" {
+    provide { Aws } {
+        let secret = std.enc.hex_decode_vec("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b")?
+        let key = packet_keys(secret, .ChaCha)?
+        let header = std.enc.hex_decode_vec("4200bff4")?
+        let ping: Vec<u8> = [1]
+        let packet = crypt_payload(key, true, 654360564, header, ping)?
+        assert std.enc.hex_str(packet) == "655e5cd55c41f69080575d7999c25a5bfb"
+        assert std.enc.hex_str(header_mask(key, packet.view_of()[1..17])?) == "aefefe7d03"
+        assert crypt_payload(key, false, 654360564, header, packet)? == ping
+        packet[1] = packet[1] ^ 1
+        assert (try crypt_payload(key, false, 654360564, header, packet)).is_err()
+    }
+}
+
+test "AES-256 GCM binds both the packet number and header" {
+    provide { Aws } {
+        let secret: Vec<u8> = Vec.filled(48, 91)
+        let key = packet_keys(secret, .Aes256)?
+        let header: Vec<u8> = [0x41, 0x01, 0x02]
+        let data: Vec<u8> = Vec.filled(1152, 7)
+        let sealed = crypt_payload(key, true, 258, header, data)?
+        assert crypt_payload(key, false, 258, header, sealed)? == data
+        assert (try crypt_payload(key, false, 257, header, sealed)).is_err()
+        header[0] = 0x61
+        assert (try crypt_payload(key, false, 258, header, sealed)).is_err()
+    }
+}

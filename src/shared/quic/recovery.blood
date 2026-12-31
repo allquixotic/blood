@@ -1,0 +1,245 @@
+namespace ulquic
+
+priv const INITIAL_WINDOW: u64 = 10 * MTU
+priv const INITIAL_TOKENS: u64 = INITIAL_WINDOW * 1000
+priv const MIN_WINDOW: u64 = 2 * MTU
+priv const FRAME_LIMIT: u64 = 2048
+priv const APPLICATION_FRAMES: u64 = FRAME_LIMIT - 64
+
+// One packet-number space per encryption level. Retransmit frame bytes in
+// fresh packets, never reuse a packet number and never replay a DATAGRAM.
+priv struct Pending {
+    data: Vec<u8>
+    reliable: bool = true
+    reset: bool = false
+    expires: u64 = 0
+    stream: Option<u64> = .None
+    offset: u64 = 0
+}
+
+priv struct Flight {
+    number: u64
+    sent: u64
+    bytes: u64
+    measured: bool
+    // Highest acknowledged packet below this flight. Zero is also the
+    // sentinel because no loss run can have a packet number below zero.
+    acked_before: u64 = 0
+    payload: Pending
+}
+
+@derive(Copy)
+priv struct LossRun {
+    first: u64
+    last: u64
+    start: u64
+}
+
+priv struct Space {
+    read: Option<Keys> = .None
+    write: Option<Keys> = .None
+    next: u64 = 0
+    protected: u64 = 0
+    received: Received = Received {}
+    ack: bool = false
+    credit_blocked: bool = false
+    largest_acked: Option<u64> = .None
+    pending: std.VecDeque<Pending> = std.VecDeque.new<Pending>()
+    outstanding: Vec<Flight> = []
+    run: Option<LossRun> = .None
+    handshake: Reassembly = Reassembly {}
+    sent_crypto: u64 = 0
+    retired: bool = false
+}
+
+priv struct Recovery {
+    in_flight: u64 = 0
+    window: u64 = INITIAL_WINDOW
+    threshold: u64 = MAX_INT
+    latest: u64 = 0
+    minimum: u64 = MAX_INT
+    smoothed: u64 = 333
+    deviation: u64 = 166
+    backoff: u64 = 0
+    recovery_at: Option<u64> = .None
+    lost: u64 = 0
+    persistent: u64 = 0
+    tokens: u64 = INITIAL_TOKENS
+    refilled: u64 = 0
+    blocked: u64 = 0
+    paced: u64 = 0
+}
+
+priv fn frame_count(space: Space) -> u64 { space.pending.len() + space.outstanding.len() }
+
+priv fn pto(r: Recovery, ack_delay: u64) -> u64 {
+    (r.smoothed + std.num.max(4 * r.deviation, 1) + ack_delay) << r.backoff
+}
+
+// RFC 9002 sections 7.7 and 7.8. Pace congestion-controlled data at
+// 1.25 * window / smoothed RTT, with at most one initial window in reserve.
+// Milli-byte accounting preserves progress at slow rates on a 1 ms clock.
+priv fn refill(mut r: Recovery, now: u64) {
+    let elapsed = std.num.min(now.saturating_sub(r.refilled), 600000)
+    r.refilled = now
+    let grant = elapsed * r.window * 1250 / std.num.max(r.smoothed, 1)
+    let cap = std.num.min(r.window, INITIAL_WINDOW) * 1000
+    r.tokens = std.num.min(cap, r.tokens + grant)
+}
+
+priv fn permit(mut r: Recovery, probe: bool = false) -> bool {
+    if probe { return true }
+    if r.in_flight + MTU > r.window {
+        r.blocked = r.blocked.saturating_add(1)
+        return false
+    }
+    if r.tokens < MTU * 1000 {
+        r.paced = r.paced.saturating_add(1)
+        return false
+    }
+    true
+}
+
+priv fn sample_rtt(mut r: Recovery, rtt: u64, delay: u64) {
+    // Reject unrealistic caller clocks rather than overflowing timer math.
+    let sample = std.num.min(600000, std.num.max(rtt, 1))
+    r.latest = sample
+    if r.minimum == MAX_INT {
+        r.minimum = sample
+        r.smoothed = sample
+        r.deviation = sample / 2
+        return
+    }
+    r.minimum = std.num.min(r.minimum, sample)
+    let adjusted = if sample >= r.minimum + delay { sample - delay } else { sample }
+    let delta = std.num.max(adjusted, r.smoothed) - std.num.min(adjusted, r.smoothed)
+    r.deviation = (r.deviation * 3 + delta) / 4
+    r.smoothed = (r.smoothed * 7 + adjusted) / 8
+}
+
+priv fn newer_than_loss(r: Recovery, sent: u64) -> bool {
+    if r.recovery_at is .Some(cutoff) { return sent > cutoff }
+    true
+}
+
+priv fn discard_space(mut space: Space, mut r: Recovery) {
+    for flight in space.outstanding { r.in_flight -= flight.bytes }
+    if std.mem.replace(mut space.read, .None) is .Some(key) { clear_keys(mut key) }
+    if std.mem.replace(mut space.write, .None) is .Some(key) { clear_keys(mut key) }
+    space = Space { retired: true }
+    r.backoff = 0
+}
+
+priv fn mark_loss(mut space: Space, mut r: Recovery, i: u64, now: u64) fails { Error } {
+    let .Some(lost) = space.outstanding.try_remove(i) else { fail .Invalid }
+    r.in_flight -= lost.bytes
+    r.lost += 1
+    if newer_than_loss(r, lost.sent) {
+        r.recovery_at = .Some(now)
+        r.window = std.num.max(MIN_WINDOW, r.window / 2)
+        r.threshold = r.window
+    }
+    if lost.payload.reliable { space.pending.push_front(move lost.payload) }
+}
+
+// RFC 9002 §7.6.2 permits one packet-number space when send times
+// cannot be compared across spaces. A gap can contain pure ACKs or
+// unsent packets and separates lost flights only if it was acknowledged.
+// Never collapse the window on a probe timeout alone.
+priv fn extend_run(mut run: Option<LossRun>, packet: Flight, duration: u64) -> bool {
+    if !packet.measured { run = .None; return false }
+    if run is .Some(prior) && packet.number > prior.last && packet.acked_before <= prior.last {
+        run = .Some(LossRun { first: prior.first, last: packet.number, start: prior.start })
+        return packet.sent.saturating_sub(prior.start) > duration
+    }
+    run = .Some(LossRun { first: packet.number, last: packet.number, start: packet.sent })
+    false
+}
+
+priv fn losses(mut space: Space, mut r: Recovery, now: u64, max_delay: u64) fails { Error } {
+    let .Some(largest) = space.largest_acked else { return }
+    let delay = std.num.max((std.num.max(r.smoothed, r.latest) * 9 + 7) / 8, 1)
+    let threshold = 3 * (r.smoothed + std.num.max(4 * r.deviation, 1) + max_delay)
+    let run = space.run
+    let persistent = false
+    let i: u64 = 0
+    // Flights are in packet and monotone send order. Lost packets always
+    // form the prefix of the still outstanding list in this space.
+    while i < space.outstanding.len() {
+        let pn = space.outstanding[i].number
+        if pn >= largest || (pn + 3 > largest && space.outstanding[i].sent + delay > now) { break }
+        if extend_run(mut run, space.outstanding[i], threshold) { persistent = true }
+        i += 1
+    }
+    space.run = run
+    while i > 0 {
+        i -= 1
+        mark_loss(mut space, mut r, i, now)?
+    }
+    if persistent {
+        r.window = MIN_WINDOW
+        r.recovery_at = .Some(now)
+        r.minimum = MAX_INT
+        r.persistent = r.persistent.saturating_add(1)
+        space.run = .None
+    }
+}
+
+priv fn acknowledge(mut c: Channels, mut space: Space, mut r: Recovery, f: Frame, now: u64, delay_ms: u64,
+    validated: bool = true) fails { Error } {
+    if f.id >= space.next { fail .Protocol }
+    let newest = space.largest_acked.is_none() || f.id > (space.largest_acked ?? 0)
+    if newest { space.largest_acked = .Some(f.id) }
+    if space.run is .Some(run) {
+        for span in f.ack {
+            if span.lo <= run.last && span.hi >= run.first { space.run = .None; break }
+        }
+    }
+    let utilized = r.in_flight + MTU >= r.window || !space.pending.is_empty()
+    // Both lists are visited from the highest packet number down.
+    // Track lower acknowledged holes even when no tracked flight was
+    // acknowledged (for example, the peer received only a pure ACK).
+    let span: u64 = 0
+    let i = space.outstanding.len()
+    while i > 0 {
+        i -= 1
+        let pn = space.outstanding[i].number
+        while span < f.ack.len() && f.ack[span].lo > pn { span += 1 }
+        if span == f.ack.len() { break }
+        let hi = f.ack[span].hi
+        if hi < pn {
+            space.outstanding[i].acked_before = std.num.max(space.outstanding[i].acked_before, hi)
+            continue
+        }
+        let .Some(sent) = space.outstanding.try_remove(i) else { fail .Invalid }
+        if now < sent.sent { fail .Invalid }
+        if newest && sent.number == f.id { sample_rtt(mut r, now - sent.sent, delay_ms) }
+        if validated { r.backoff = 0 }
+        r.in_flight -= sent.bytes
+        if sent.payload.stream is .Some(id) { release_frame(mut c, mut space, id)? }
+        if utilized && newer_than_loss(r, sent.sent) && r.window < WINDOW {
+            if r.window < r.threshold { r.window += sent.bytes }
+            else { r.window += std.num.max(1, MTU * sent.bytes / r.window) }
+            r.window = std.num.min(r.window, WINDOW)
+        }
+    }
+    losses(mut space, mut r, now, c.limits.ack_delay)?
+}
+
+// This is a proposal only. A blocked server must not retain a stream
+// reference or increment backoff until a probe can actually be emitted.
+priv fn timeout_probe(c: Channels, space: Space, r: Recovery, now: u64, max_delay: u64, idle_since: Option<u64>)
+    -> Option<Pending> fails { Error } {
+    let last = if space.outstanding.is_empty() {
+        let .Some(when) = idle_since else { return .None }
+        when
+    } else { space.outstanding[space.outstanding.len() - 1].sent }
+    if now < last || now - last < pto(r, max_delay) { return .None }
+    if frame_count(space) >= FRAME_LIMIT + 16 { fail .Limit }
+    // A PTO alone is not a congestion signal. Probe with the oldest reliable
+    // data. DATAGRAM-only traffic gets a PING and never retransmits gameplay.
+    for sent in space.outstanding {
+        if sent.payload.reliable && !obsolete(c, sent.payload, now) { return .Some(sent.payload.clone()) }
+    }
+    .Some(Pending { data: [1], reliable: false })
+}

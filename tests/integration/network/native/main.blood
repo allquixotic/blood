@@ -1,0 +1,221 @@
+/// The socket peer for independent interoperability tests. Loopback only.
+/// No driver protocol, host-side TLS adapter or shared codec on the wire.
+namespace nativepeer
+
+priv struct Exchange {
+    server: bool
+    edge: Edge = Edge {}
+    bulk: bool
+    connected: bool = false
+    stream: bool = false
+    datagram: bool = false
+    uni: bool = false
+    bidi: std.bytes.Bytes = std.bytes.Bytes.new()
+    incoming: std.bytes.Bytes = std.bytes.Bytes.new()
+    resend: u64 = 0
+    deadline: u64
+    until: u64 = 0
+}
+
+priv fn done(x: Exchange) -> bool { ordinary(x) && (x.edge.length == 0 || x.edge.echoed) }
+
+priv fn ordinary(x: Exchange) -> bool { x.connected && x.stream && x.datagram && (!x.bulk || x.uni) }
+
+priv fn step(mut x: Exchange, mut s: webtransport.Session, now: u64) -> bool
+    needs { std.sys.Stdio } fails { webtransport.Error, std.sys.IoError, ulquic.Error } {
+    for e in s.take_events() {
+        match e.kind {
+            .Connected => {
+                let .Some(n) = s.negotiated() else { fail webtransport.Error.Requirements }
+                std.sys.Stdio.write_out("connected draft=${n.draft} unreliable=${n.unreliable} datagram=${n.max_datagram}\n")?
+                x.connected = true
+                if !x.server {
+                    let id = s.open_stream(false)?
+                    s.send(id, "attack", true)?
+                    if x.bulk {
+                        let uni = s.open_stream(true)?
+                        s.send(uni, "room-state", true)?
+                    }
+                }
+            },
+            .Stream => {
+                let uni = e.id & 2 != 0
+                if x.server && uni && x.uni && x.edge.length != 0 {
+                    if e.fin || e.data.len() + x.edge.prefix.len() > 4 { fail webtransport.Error.Protocol }
+                    x.edge.prefix.push_bytes(e.data)
+                    continue
+                }
+                if uni { x.incoming.push_bytes(e.data) } else { x.bidi.push_bytes(e.data) }
+                if e.fin {
+                    if uni {
+                        if x.server {
+                            let reply = s.open_stream(true)?
+                            s.send(reply, x.incoming.view_of(), true)?
+                        } else if (x.incoming.to_str() ?? "") != "room-state" { fail webtransport.Error.Protocol }
+                        x.uni = true
+                    } else {
+                        if x.server { s.send(e.id, x.bidi.view_of(), true)? }
+                        else if (x.bidi.to_str() ?? "") != "attack" { fail webtransport.Error.Protocol }
+                        x.stream = true
+                    }
+                }
+            },
+            .Datagram => {
+                if x.edge.length != 0 && e.data.len() == x.edge.length {
+                    if e.data != Vec.filled<u8>(x.edge.length, 122) { fail webtransport.Error.Protocol }
+                    x.edge.received = true
+                    continue
+                }
+                if x.server { s.datagram(e.data)? }
+                else if e.data != std.bytes.of_str("pos") { fail webtransport.Error.Protocol }
+                x.datagram = true
+            },
+            .Closed => { if !done(x) { fail ulquic.Error.Closed } },
+            .Rejected => {
+                std.sys.Stdio.write_out("rejected status=${e.code}\n")?
+                if x.server { return true }
+                fail webtransport.Error.Requirements
+            },
+            .Reset => {
+                if !x.server || x.edge.length == 0 || !e.has_code || e.code != 77 || e.id & 2 == 0 {
+                    fail webtransport.Error.Protocol
+                }
+                x.edge.reset = true
+            },
+            .Stop | .Drain => {},
+        }
+    }
+    if x.connected && !x.server && !x.datagram && now >= x.resend && !s.is_closed() {
+        s.datagram("pos")?
+        x.resend = now + 100
+    }
+    edge_step(mut x, mut s, now)?
+    if done(x) && x.until == 0 {
+        if x.edge.length > 0 { std.sys.Stdio.write_out("passed reset=77 datagram=${x.edge.length}\n")? }
+        std.sys.Stdio.write_out("passed bidi datagram uni=${x.uni}\n")?
+        if !x.server && !s.is_closed() {
+            s.drain()?
+            s.close(0, "done")?
+        }
+        x.until = now + (if x.server { 1000 } else { 350 })
+    }
+    if now >= x.deadline { fail ulquic.Error.Timeout }
+    s.peer_fin() || (x.until != 0 && now >= x.until)
+}
+
+priv fn udp(fd: std.os.Fd, addr: std.sys.SocketAddr, mut c: ulquic.Connection, authority: str, mut x: Exchange)
+    needs { ulquic.Aws, ulquic.TlsAbi, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll }
+    fails { ulquic.Error, std.sys.IoError, webtransport.Error } {
+    ulnet.handshake_udp(mut c, fd, addr, x.deadline)?
+    let b = ulnet.Binding.over_quic(c, x.server, authority)?
+    loop {
+        b.incoming(mut c) catch { ulquic.Error.Closed if done(x) => return, _ => ? }
+        let now = ulnet.millis()
+        let stop = step(mut x, mut b.session, now)?
+        b.outgoing(mut c, now)?
+        ulnet.send_udp(mut c, fd, addr, now)?
+        if stop { return }
+        ulnet.recv_udp(mut c, fd, addr, 10)?
+    }
+}
+
+priv fn tcp(fd: std.os.Fd, id: ulquic.Identity, authority: str, mut x: Exchange)
+    needs { ulquic.TlsAbi, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs }
+    fails { ulquic.Error, std.sys.IoError, webtransport.Error } {
+    let tls = ulquic.Tls.new(id, false, [])?
+    defer tls.destroy()
+    let preface = ulnet.handshake_tcp(mut tls, fd, x.deadline)?
+    let b = ulnet.Binding.over_tcp(tls, x.server, authority)?
+    if !preface.is_empty() { b.session.receive(0, preface, false)? }
+    loop {
+        let stop = step(mut x, mut b.session, ulnet.millis())?
+        b.outgoing_tcp(mut tls)?
+        ulnet.send_tcp(mut tls, fd)?
+        // A local close produces an event too. Wait through any trailing
+        // DATA until the peer actually sends HTTP/2 END_STREAM.
+        if b.session.peer_fin() && stop {
+            std.sys.Stdio.write_out("received END_STREAM\n")?
+            ulnet.finish_tcp(mut tls, fd, ulnet.millis() + 1000)?
+            return
+        }
+        let payload = ulnet.recv_tcp(mut tls, fd, 10)?
+        if !payload.is_empty() { b.session.receive(0, payload, false)? }
+        if !tls.ready() && !b.session.peer_fin() { fail ulquic.Error.Closed }
+    }
+}
+
+pub fn main() fails { ulquic.Error, std.sys.IoError, webtransport.Error } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, ulquic.Aws, ulquic.TlsAbi } {
+        let a = std.os.args()
+        if a.len() < 4 || (a[0] != "h2" && a[0] != "h3" && a[0] != "auto") || (a[1] != "server" && a[1] != "client") { fail ulquic.Error.Invalid }
+        let server = a[1] == "server"
+        let port = std.num.parse_u64(a[2]) catch { _ => fail ulquic.Error.Invalid }
+        if port == 0 || port > 65535 { fail ulquic.Error.Invalid }
+        let addr = std.sys.SocketAddr.localhost(port.to_u16())
+        let base = a[3].clone()
+        let x = Exchange { server, bulk: a.len() > 4, deadline: ulnet.millis() + 12000 }
+        if a.len() > 5 {
+            x.edge = if a[5] == "native" { Edge { length: 1169, keep: true } } else { Edge { length: 1149 } }
+        }
+        let id = ulquic.Identity { server, name: "localhost", chain: "$base/leaf.crt", key_file: "$base/leaf.key", trust: "$base/ca.crt" }
+        let authority = std.sys.Env.var("UL_NATIVE_AUTHORITY") ?? "localhost:$port"
+        if a[0] == "auto" {
+            if server { fail ulquic.Error.Invalid }
+            if std.sys.Env.var("UL_TEST_UNTRUSTED").is_some() { id.trust = "$base/other.crt" }
+            let sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move sock)
+            let c = ulquic.Connection.connect(id, ulnet.millis())?
+            defer c.destroy()
+            let path = ulnet.negotiate(mut c, sock, addr, ulnet.millis() + 1300) catch {
+                ulquic.Error.Certificate => {
+                    std.sys.Stdio.write_out("TLS Certificate rejected\n")?
+                    fail ulquic.Error.Certificate
+                },
+                _ => ?
+            }
+            std.sys.Stdio.write_out("${path.log()}\n")?
+            if path == .H3 {
+                udp(sock, addr, mut c, authority, mut x)?
+            } else {
+                let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 3, nsec: 0 }))?
+                defer std.sys.Net.close_quiet(move fd)
+                tcp(fd, id, authority, mut x)?
+            }
+        } else if a[0] == "h3" {
+            let fd = std.sys.bind_udp(if server { addr } else { std.sys.SocketAddr.localhost(0) })?
+            defer std.sys.Net.close_quiet(move fd)
+            if server {
+                std.sys.Stdio.write_out("ready\n")?
+                loop {
+                    if ulnet.millis() >= x.deadline || !ulnet.readable(fd, 10000)? { fail ulquic.Error.Timeout }
+                    let buf = std.bytes.Bytes.new()
+                    let info = std.sys.Net.recv_from(fd, mut buf, 65535)?
+                    if ulquic.version_reply(buf.view_of())? is .Some(reply) {
+                        let _ = std.sys.Net.send_to(fd, info.addr, reply)?
+                        continue
+                    }
+                    let c = ulquic.Connection.accept(id, buf.view_of(), ulnet.millis())?
+                    defer c.destroy()
+                    udp(fd, info.addr, mut c, authority, mut x)?
+                    break
+                }
+            } else {
+                let c = ulquic.Connection.connect(id, ulnet.millis())?
+                defer c.destroy()
+                udp(fd, addr, mut c, authority, mut x)?
+            }
+        } else if server {
+            let listen = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listen)
+            std.sys.Stdio.write_out("ready\n")?
+            if !ulnet.readable(listen, 10000)? { fail ulquic.Error.Timeout }
+            let fd = std.sys.Net.accept(listen)?
+            defer std.sys.Net.close_quiet(move fd)
+            tcp(fd, id, authority, mut x)?
+        } else {
+            let fd = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            tcp(fd, id, authority, mut x)?
+        }
+    }
+}

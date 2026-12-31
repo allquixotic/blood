@@ -1,0 +1,91 @@
+Package {
+    name: "ulquic"
+    caps: [.Fs, .Random]
+    test_caps: [.Clock, .Env, .Net, .Process, .Stdio, .Tty]
+    ffi: Ffi {
+        symbols: [
+            "anomaly_awslc_EVP_sha256",
+            "anomaly_awslc_EVP_sha384",
+            "anomaly_awslc_HKDF_extract",
+            "anomaly_awslc_HKDF_expand",
+            "anomaly_awslc_EVP_aead_aes_128_gcm",
+            "anomaly_awslc_EVP_aead_aes_256_gcm",
+            "anomaly_awslc_EVP_aead_chacha20_poly1305",
+            "anomaly_awslc_EVP_AEAD_CTX_new",
+            "anomaly_awslc_EVP_AEAD_CTX_free",
+            "anomaly_awslc_EVP_AEAD_CTX_seal",
+            "anomaly_awslc_EVP_AEAD_CTX_open",
+            "anomaly_awslc_EVP_aes_128_ecb",
+            "anomaly_awslc_EVP_aes_256_ecb",
+            "anomaly_awslc_EVP_CIPHER_CTX_new",
+            "anomaly_awslc_EVP_CIPHER_CTX_free",
+            "anomaly_awslc_EVP_EncryptInit_ex",
+            "anomaly_awslc_EVP_EncryptUpdate",
+            "anomaly_awslc_CRYPTO_chacha_20",
+            "anomaly_awslc_RAND_bytes",
+            "anomaly_awslc_ERR_clear_error",
+            "anomaly_awslc_TLS_method",
+            "anomaly_awslc_SSL_CTX_new",
+            "anomaly_awslc_SSL_CTX_free",
+            "anomaly_awslc_SSL_CTX_set_min_proto_version",
+            "anomaly_awslc_SSL_CTX_set_max_proto_version",
+            "anomaly_awslc_SSL_CTX_use_certificate_chain_file",
+            "anomaly_awslc_SSL_CTX_use_PrivateKey_file",
+            "anomaly_awslc_SSL_CTX_check_private_key",
+            "anomaly_awslc_SSL_CTX_load_verify_locations",
+            "anomaly_awslc_SSL_CTX_set_verify",
+            "anomaly_awslc_SSL_new",
+            "anomaly_awslc_SSL_free",
+            "anomaly_awslc_SSL_set_accept_state",
+            "anomaly_awslc_SSL_set_connect_state",
+            "anomaly_awslc_SSL_set1_host",
+            "anomaly_awslc_SSL_set_tlsext_host_name",
+            "anomaly_awslc_SSL_set_alpn_protos",
+            "anomaly_awslc_SSL_version",
+            "anomaly_awslc_SSL_get_verify_result",
+            "anomaly_awslc_SSL_do_handshake",
+            "anomaly_awslc_SSL_get_error",
+            "anomaly_awslc_SSL_read",
+            "anomaly_awslc_SSL_write",
+            "anomaly_awslc_SSL_shutdown",
+            "anomaly_awslc_BIO_s_mem",
+            "anomaly_awslc_BIO_new",
+            "anomaly_awslc_BIO_free",
+            "anomaly_awslc_SSL_set_bio",
+            "anomaly_awslc_SSL_get_rbio",
+            "anomaly_awslc_SSL_get_wbio",
+            "anomaly_awslc_BIO_ctrl_pending",
+            "anomaly_awslc_BIO_write",
+            "anomaly_awslc_BIO_read",
+            "anomaly_awslc_SSL_set_quic_transport_params",
+            "anomaly_awslc_SSL_quic_read_level",
+            "anomaly_awslc_SSL_provide_quic_data",
+            "anomaly_awslc_SSL_process_quic_post_handshake",
+            "ul_quic_bind",
+            "ul_quic_unbind",
+            "ul_quic_take",
+            "ul_tls_peer",
+            "ul_tls_select",
+        ]
+        archives: [
+            Archive {
+                target: "linux-x64"
+                url: "https://anoma.ly/release/awslc/files/eca8d3abe9fdde789e2a13c6585b7289cbd0a63378c9756216a3efc41cf80597/awslc-5.19.0-1-linux-x64.tar.gz"
+                sha256: "eca8d3abe9fdde789e2a13c6585b7289cbd0a63378c9756216a3efc41cf80597"
+            },
+            Archive {
+                target: "macos-arm64"
+                url: "https://anoma.ly/release/awslc/files/b9ff7f1cbf1bcceb60e4c78c48d214957379593a1989ffe4d21de87d210dc942/awslc-5.19.0-1-macos-arm64.tar.gz"
+                sha256: "b9ff7f1cbf1bcceb60e4c78c48d214957379593a1989ffe4d21de87d210dc942"
+            },
+            Archive {
+                target: "windows-x64"
+                url: "https://anoma.ly/release/awslc/files/8abe41202f62287f19b816838cccf3aa258d0e39f399bf1a2a77abac702524b3/awslc-5.19.0-1-windows-x64.zip"
+                sha256: "8abe41202f62287f19b816838cccf3aa258d0e39f399bf1a2a77abac702524b3"
+            }
+        ]
+        common: Link { lib_dirs: ["vendor/lib"], libs: ["ulcallbacks", "anomaly_awslc_ssl", "anomaly_awslc_crypto"] }
+        linux: Link { libs: ["dl"], ld_flags: ["-pthread"] }
+        windows: Link { libs: ["ws2_32", "advapi32", "bcrypt", "user32"] }
+    }
+}

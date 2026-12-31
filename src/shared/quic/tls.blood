@@ -1,0 +1,275 @@
+namespace ulquic
+
+@repr(transparent) @derive(Copy)
+priv struct Method { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+priv struct Context { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+priv struct Ssl { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+priv struct BioMethod { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+priv struct Bio { priv raw: u64 }
+
+/// Pinned AWS-LC API and five callback adapters. All handles stay in this file.
+pub shareable extern service TlsAbi {
+    priv fn method() -> Method = "anomaly_awslc_TLS_method"
+    priv fn ctx_new(method: Method) -> Option<Context> = "anomaly_awslc_SSL_CTX_new"
+    priv fn ctx_free(ctx: Context) = "anomaly_awslc_SSL_CTX_free"
+    priv fn minimum(ctx: Context, v: u16) -> i32 = "anomaly_awslc_SSL_CTX_set_min_proto_version"
+    priv fn maximum(ctx: Context, v: u16) -> i32 = "anomaly_awslc_SSL_CTX_set_max_proto_version"
+    priv fn chain(ctx: Context, path: std.ffi.CStr) -> i32 = "anomaly_awslc_SSL_CTX_use_certificate_chain_file"
+    priv fn key(ctx: Context, path: std.ffi.CStr, kind: i32) -> i32 = "anomaly_awslc_SSL_CTX_use_PrivateKey_file"
+    priv fn check_key(ctx: Context) -> i32 = "anomaly_awslc_SSL_CTX_check_private_key"
+    priv fn trust(ctx: Context, ca: std.ffi.CStr, @ptr dir: Option<[u8]>) -> i32 = "anomaly_awslc_SSL_CTX_load_verify_locations"
+    priv fn verify(ctx: Context, mode: i32, @ptr callback: Option<[u8]>) = "anomaly_awslc_SSL_CTX_set_verify"
+    priv fn new_ssl(ctx: Context) -> Option<Ssl> = "anomaly_awslc_SSL_new"
+    priv fn free_ssl(ssl: Ssl) = "anomaly_awslc_SSL_free"
+    priv fn accept(ssl: Ssl) = "anomaly_awslc_SSL_set_accept_state"
+    priv fn connect(ssl: Ssl) = "anomaly_awslc_SSL_set_connect_state"
+    priv fn set_host(ssl: Ssl, host: std.ffi.CStr) -> i32 = "anomaly_awslc_SSL_set1_host"
+    priv fn sni(ssl: Ssl, host: std.ffi.CStr) -> i32 = "anomaly_awslc_SSL_set_tlsext_host_name"
+    priv fn alpn(ssl: Ssl, @ptr value: [u8], n: u32) -> i32 = "anomaly_awslc_SSL_set_alpn_protos"
+    priv fn version(ssl: Ssl) -> i32 = "anomaly_awslc_SSL_version"
+    priv fn verify_result(ssl: Ssl) -> std.ffi.CLong = "anomaly_awslc_SSL_get_verify_result"
+    priv fn step(ssl: Ssl) -> i32 = "anomaly_awslc_SSL_do_handshake"
+    priv fn status(ssl: Ssl, result: i32) -> i32 = "anomaly_awslc_SSL_get_error"
+    priv fn read(ssl: Ssl, @ptr mut buf: [u8], n: i32) -> i32 = "anomaly_awslc_SSL_read"
+    priv fn write(ssl: Ssl, @ptr buf: [u8], n: i32) -> i32 = "anomaly_awslc_SSL_write"
+    priv fn shutdown(ssl: Ssl) -> i32 = "anomaly_awslc_SSL_shutdown"
+    priv fn memory() -> BioMethod = "anomaly_awslc_BIO_s_mem"
+    priv fn bio(method: BioMethod) -> Option<Bio> = "anomaly_awslc_BIO_new"
+    priv fn free_bio(bio: Bio) -> i32 = "anomaly_awslc_BIO_free"
+    priv fn attach(ssl: Ssl, input: Bio, output: Bio) = "anomaly_awslc_SSL_set_bio"
+    priv fn input(ssl: Ssl) -> Bio = "anomaly_awslc_SSL_get_rbio"
+    priv fn output(ssl: Ssl) -> Bio = "anomaly_awslc_SSL_get_wbio"
+    priv fn pending(bio: Bio) -> u64 = "anomaly_awslc_BIO_ctrl_pending"
+    priv fn feed(bio: Bio, @ptr data: [u8], n: i32) -> i32 = "anomaly_awslc_BIO_write"
+    priv fn drain(bio: Bio, @ptr mut data: [u8], n: i32) -> i32 = "anomaly_awslc_BIO_read"
+    priv fn params(ssl: Ssl, data: [u8]) -> i32 = "anomaly_awslc_SSL_set_quic_transport_params"
+    priv fn level(ssl: Ssl) -> i32 = "anomaly_awslc_SSL_quic_read_level"
+    priv fn crypto(ssl: Ssl, level: i32, data: [u8]) -> i32 = "anomaly_awslc_SSL_provide_quic_data"
+    priv fn post(ssl: Ssl) -> i32 = "anomaly_awslc_SSL_process_quic_post_handshake"
+    priv fn bind(ssl: Ssl) -> i32 = "ul_quic_bind"
+    priv fn unbind(ssl: Ssl) = "ul_quic_unbind"
+    priv fn take(ssl: Ssl, level: u32, kind: u32, mut suite: u16, mut out: [u8]) -> i32 = "ul_quic_take"
+    priv fn peer(ssl: Ssl, params: u32, mut out: [u8]) -> i32 = "ul_tls_peer"
+    priv fn select(ctx: Context, protocol: u8) = "ul_tls_select"
+}
+
+/// The client must supply an explicit trust bundle and DNS name. No verify-off mode.
+pub struct Identity {
+    pub server: bool = false
+    pub name: str = ""
+    pub trust: str = ""
+    pub chain: str = ""
+    pub key_file: str = ""
+}
+
+pub linear struct Tls {
+    priv ssl: Ssl
+    priv server: bool
+    priv quic: bool
+    priv established: bool
+    priv closed: bool
+    priv sent_close: bool = false
+}
+
+priv fn create_ssl(id: Identity, h3: bool) -> Ssl needs { TlsAbi, std.mem.Arena } fails { Error, std.Malformed } {
+    let .Some(ctx) = TlsAbi.ctx_new(TlsAbi.method()) else { fail .Tls }
+    defer TlsAbi.ctx_free(ctx)
+    if TlsAbi.minimum(ctx, 0x0304) != 1 || TlsAbi.maximum(ctx, 0x0304) != 1 { fail .Tls }
+    let protocol: u8 = if h3 { 51 } else { 50 }
+    if id.server {
+        if id.chain.is_empty() || id.key_file.is_empty() { fail .Invalid }
+        if TlsAbi.chain(ctx, std.ffi.CStr.from_str(id.chain)?) != 1 ||
+           TlsAbi.key(ctx, std.ffi.CStr.from_str(id.key_file)?, 1) != 1 ||
+           TlsAbi.check_key(ctx) != 1 { fail .Certificate }
+        TlsAbi.select(ctx, protocol)
+    } else {
+        if id.name.is_empty() || id.name.len() > 253 || id.trust.is_empty() { fail .Invalid }
+        TlsAbi.verify(ctx, 1, .None)
+        if TlsAbi.trust(ctx, std.ffi.CStr.from_str(id.trust)?, .None) != 1 { fail .Certificate }
+    }
+    let .Some(ssl) = TlsAbi.new_ssl(ctx) else { fail .Tls }
+    errdefer TlsAbi.free_ssl(ssl)
+    if id.server { TlsAbi.accept(ssl) }
+    else {
+        let name = std.ffi.CStr.from_str(id.name)?
+        let offer: Vec<u8> = [2, 104, protocol]
+        if TlsAbi.set_host(ssl, name) != 1 || TlsAbi.sni(ssl, name) != 1 { fail .Certificate }
+        if TlsAbi.alpn(ssl, offer, 3) != 0 { fail .Alpn }
+        TlsAbi.connect(ssl)
+    }
+    ssl
+}
+
+pub fn Tls.new(id: Identity, h3: bool, params: [u8]) -> Tls needs { TlsAbi, std.sys.Fs } fails { Error } {
+    if params.len() > 4096 || h3 == params.is_empty() { fail .Invalid }
+    let paths: Vec<str> = if id.server { [id.chain.clone(), id.key_file.clone()] } else { [id.trust.clone()] }
+    for path in paths {
+        if path.is_empty() { fail .Invalid }
+        if !(std.sys.Fs.exists(path) catch { _ => fail .Certificate }) { fail .Certificate }
+    }
+    let ssl = provide { std.mem.Arena } {
+        create_ssl(id, h3) catch { std.Malformed { .. } => fail .Invalid, _ => ? }
+    }
+    errdefer TlsAbi.free_ssl(ssl)
+    if h3 {
+        if TlsAbi.bind(ssl) != 1 { fail .Tls }
+        if TlsAbi.params(ssl, params) != 1 {
+            TlsAbi.unbind(ssl)
+            fail .Parameter
+        }
+    } else {
+        let .Some(input) = TlsAbi.bio(TlsAbi.memory()) else { fail .Tls }
+        let .Some(output) = TlsAbi.bio(TlsAbi.memory()) else {
+            let _ = TlsAbi.free_bio(input)
+            fail .Tls
+        }
+        TlsAbi.attach(ssl, input, output)
+    }
+    Tls { ssl, server: id.server, quic: h3, established: false, closed: false }
+}
+
+pub fn Tls.destroy(move t: Tls) needs { TlsAbi } {
+    let Tls { ssl, quic, .. } = move t
+    if quic { TlsAbi.unbind(ssl) }
+    TlsAbi.free_ssl(ssl)
+}
+
+pub fn Tls.ready(t: Tls) -> bool { t.established && !t.closed }
+
+/// A local TLS shutdown leaves a read half open until the peer responds.
+pub fn Tls.can_send(t: Tls) -> bool { !t.quic && t.ready() && !t.sent_close }
+
+/// A TLS close_notify was consumed. The same receive call can return
+/// authenticated plaintext immediately preceding that notification.
+pub fn Tls.peer_finished(t: Tls) -> bool { !t.quic && t.established && t.closed }
+
+priv fn ssl_error(t: Tls, rc: i32) -> bool needs { TlsAbi } fails { Error } {
+    let status = TlsAbi.status(t.ssl, rc)
+    if status == 2 { return false }
+    if status == 6 { fail .Closed }
+    if !t.server && TlsAbi.verify_result(t.ssl).to_i64() != 0 { fail .Certificate }
+    fail .Tls
+}
+
+priv fn handshake(mut t: Tls) needs { TlsAbi } fails { Error } {
+    if t.closed { fail .Closed }
+    if t.established { return }
+    let rc = TlsAbi.step(t.ssl)
+    if rc != 1 {
+        let _ = ssl_error(t, rc)?
+        return
+    }
+    if TlsAbi.version(t.ssl) != 0x0304 { fail .Tls }
+    if !t.server && TlsAbi.verify_result(t.ssl).to_i64() != 0 { fail .Certificate }
+    let proto: Vec<u8> = Vec.filled(2, 0)
+    if TlsAbi.peer(t.ssl, 0, mut proto) != 2 || proto[0] != 104 || proto[1] != (if t.quic { 51 } else { 50 }) { fail .Alpn }
+    t.established = true
+}
+
+priv fn level_code(level: Level) -> u32 {
+    match level { .Initial => 0, .Handshake => 2, .Application => 3 }
+}
+
+priv fn feed_crypto(mut t: Tls, level: Level, data: [u8]) needs { TlsAbi } fails { Error } {
+    if !t.quic || data.len() > 65536 { fail .Invalid }
+    if !data.is_empty() {
+        let code = level_code(level).to_i32()
+        if TlsAbi.level(t.ssl) != code || TlsAbi.crypto(t.ssl, code, data) != 1 { fail .Tls }
+    }
+    if !t.established { handshake(mut t)? }
+    else if !data.is_empty() && TlsAbi.post(t.ssl) != 1 { fail .Tls }
+}
+
+priv fn take_flight(t: Tls, level: Level) -> Vec<u8> needs { TlsAbi } fails { Error } {
+    if !t.quic { fail .Invalid }
+    let out: Vec<u8> = Vec.filled(65536, 0)
+    let suite: u16 = 0
+    let n = TlsAbi.take(t.ssl, level_code(level), 2, mut suite, mut out)
+    if n < 0 { fail .Tls }
+    out.slice(0, n.to_u64())
+}
+
+priv fn take_keys(t: Tls, level: Level, write: bool) -> Option<Keys> needs { TlsAbi, Aws } fails { Error } {
+    if !t.quic { fail .Invalid }
+    let secret: Vec<u8> = Vec.filled(48, 0)
+    defer wipe_bytes(mut secret)
+    let suite: u16 = 0
+    let n = TlsAbi.take(t.ssl, level_code(level), if write { 1 } else { 0 }, mut suite, mut secret)
+    if n == 0 { return .None }
+    if n < 0 || n > 48 { fail .Tls }
+    let kind: Suite = match suite {
+        0x1301 => .Aes128, 0x1302 => .Aes256, 0x1303 => .ChaCha, _ => fail .Unsupported
+    }
+    let keys = packet_keys(secret.view_of()[0..n.to_u64()], kind)?
+    errdefer clear_keys(mut keys)
+    if level == .Application {
+        keys.future = expand_label(secret.view_of()[0..n.to_u64()], "quic ku", n.to_u64())?
+    }
+    .Some(move keys)
+}
+
+priv fn peer_parameters(t: Tls) -> Vec<u8> needs { TlsAbi } fails { Error } {
+    if !t.quic || !t.ready() { fail .Invalid }
+    let params: Vec<u8> = Vec.filled(4096, 0)
+    let n = TlsAbi.peer(t.ssl, 1, mut params)
+    if n <= 0 { fail .Parameter }
+    params.slice(0, n.to_u64())
+}
+
+// HTTP/2 consumes and emits arbitrary TCP fragments. Memory BIOs do not
+// access a socket. A caller controls pacing, the receive window and timeout.
+pub fn Tls.receive(mut t: Tls, data: [u8]) -> Vec<u8> needs { TlsAbi } fails { Error } {
+    if t.quic || data.len() > 262144 { fail .Invalid }
+    if t.closed { fail .Closed }
+    let input = TlsAbi.input(t.ssl)
+    if TlsAbi.pending(input) + data.len() > 524288 { fail .Limit }
+    if !data.is_empty() && TlsAbi.feed(input, data, data.len().to_i32()) != data.len().to_i32() { fail .Tls }
+    handshake(mut t)?
+    if !t.established { return [] }
+    let buf: Vec<u8> = Vec.filled(16384, 0)
+    let out = std.bytes.Bytes.new()
+    loop {
+        let n = TlsAbi.read(t.ssl, mut buf, 16384)
+        if n <= 0 {
+            if TlsAbi.status(t.ssl, n) == 6 {
+                t.closed = true
+                break
+            }
+            let _ = ssl_error(t, n)?
+            break
+        }
+        out.push_bytes(buf.view_of()[0..n.to_u64()])
+        if out.len() > 524288 { fail .Limit }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn Tls.send(mut t: Tls, data: [u8]) needs { TlsAbi } fails { Error } {
+    if !t.can_send() || data.len() > 262144 { fail .Invalid }
+    if TlsAbi.pending(TlsAbi.output(t.ssl)) > 262144 { fail .Limit }
+    if !data.is_empty() && TlsAbi.write(t.ssl, data, data.len().to_i32()) != data.len().to_i32() { fail .Tls }
+}
+
+pub fn Tls.take_output(mut t: Tls) -> Vec<u8> needs { TlsAbi } fails { Error } {
+    if t.quic { fail .Invalid }
+    let output = TlsAbi.output(t.ssl)
+    let size = TlsAbi.pending(output)
+    if size == 0 { return [] }
+    if size > 1048576 { fail .Limit }
+    let data: Vec<u8> = Vec.filled(size, 0)
+    if TlsAbi.drain(output, mut data, size.to_i32()) != size.to_i32() { fail .Tls }
+    data
+}
+
+pub fn Tls.finish(mut t: Tls) needs { TlsAbi } fails { Error } {
+    if t.quic || !t.established { fail .Invalid }
+    if t.sent_close { return }
+    let rc = TlsAbi.shutdown(t.ssl)
+    if rc < 0 { fail .Tls }
+    t.sent_close = true
+    t.closed = rc == 1 || t.closed
+}

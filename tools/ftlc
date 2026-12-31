@@ -1,0 +1,11 @@
+#!/bin/bash
+# Single compiler entry point for native C and C++ dependencies and oracles.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+base="$root/build/ftlc"
+python3 "$root/tools/setup-ftlc.py" --ensure >/dev/null
+read -r release asset digest <"$base/release"
+[[ "$release" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+export FTLC_JOBS=2 FTLC_THREADS=2 FTLC_CACHE_DIR="$base/cache/$release" TMPDIR="$base/tmp"
+mkdir -p "$FTLC_CACHE_DIR"
+exec nice -n 8 "$base/bin/ftlc" "$@"

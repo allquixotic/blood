@@ -1,0 +1,83 @@
+namespace ulquic
+
+test "a blocked UDP write discards only expired movement and restores its piggybacked ACK" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let c = Connection.connect(fixture(false), 0)?
+        defer c.destroy()
+        let s = Connection.accept(fixture(true), first_flight(mut c, 0)?, 0)?
+        defer s.destroy()
+        let now = settle(mut c, mut s, 1)?
+        s.send(3, [7], true)?
+        let _ = pump(mut s, mut c, now)?
+        assert c.state.spaces[2].ack
+        let number = c.state.spaces[2].next
+        let prior = c.state.sent
+        let before = c.state.recovery.in_flight
+        let lost = c.losses()
+        let dropped = c.dropped()
+        let expired = c.expired_datagrams()
+        c.datagram([4], now + 4)?
+        // Simulate the driver retaining this protected packet on WouldBlock.
+        let .Some(held) = c.transmit(now)? else { fail Error.Invalid }
+        assert held.len() > 0 && !c.state.spaces[2].ack
+        assert !c.expire_unsent(now + 3)?
+        assert c.expire_unsent(now + 4)?
+        assert !c.expire_unsent(now + 4)?
+        assert c.state.spaces[2].next == number + 1 && c.state.spaces[2].ack
+        assert c.state.recovery.in_flight == before && c.state.sent == prior
+        assert c.losses() == lost && c.dropped() == dropped + 1
+        assert c.expired_datagrams() == expired + 1
+        let _ = pump(mut c, mut s, now + 4)?
+        assert s.take_events().is_empty() && s.state.recovery.in_flight == 0
+        c.send(4, [8,9], true)?
+        let .Some(ordered) = c.transmit(now + 5)? else { fail Error.Invalid }
+        assert !c.expire_unsent(now + 400)?
+        s.receive(ordered, now + 400)?
+        let events = s.take_events()
+        assert events.len() == 1 && events[0].kind == .Stream && events[0].data == [8,9]
+    }
+}
+
+test "the first ack-eliciting send restarts idle exactly once even on a shared clock tick" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let c = Connection.connect(fixture(false), 0)?
+        defer c.destroy()
+        let s = Connection.accept(fixture(true), first_flight(mut c, 0)?, 0)?
+        defer s.destroy()
+        let now = settle(mut c, mut s, 1)?
+        s.send(3, [7], true)?
+        let _ = pump(mut s, mut c, now)?
+        assert c.state.last_rx == now && c.state.restart
+        c.datagram([1], now + 100)?
+        assert c.transmit(now)?.is_some()
+        assert c.state.last_tx == now && !c.state.restart
+        c.datagram([2], now + 100)?
+        assert c.transmit(now + 1)?.is_some()
+        assert c.state.last_tx == now && !c.state.restart
+        s.send(7, [8], true)?
+        let _ = pump(mut s, mut c, now + 2)?
+        assert c.state.restart
+        c.datagram([3], now + 100)?
+        assert c.transmit(now + 3)?.is_some()
+        assert c.state.last_tx == now + 3 && !c.state.restart
+    }
+}
+
+test "classifying a queued authenticated close cannot deliver data or restart an expired connection" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let c = Connection.connect(fixture(false), 0)?
+        defer c.destroy()
+        let s = Connection.accept(fixture(true), first_flight(mut c, 0)?, 0)?
+        defer s.destroy()
+        let now = settle(mut c, mut s, 1)?
+        c.datagram([7], now + 200)?
+        let .Some(data) = c.transmit(now + 1)? else { fail Error.Invalid }
+        c.close(0)?
+        let .Some(close) = c.transmit(now + 2)? else { fail Error.Invalid }
+        assert !s.queued_close(close)
+        assert (try s.receive(data, now + 31000)) is .Err(.Timeout)
+        assert !s.queued_close(data) && s.queued_close(close)
+        close[close.len() - 1] = close[close.len() - 1] ^ 1
+        assert !s.queued_close(close) && s.closed() && s.take_events().is_empty()
+    }
+}

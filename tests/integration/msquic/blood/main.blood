@@ -1,0 +1,105 @@
+/// QUIC-level exchange for the MsQuic interop driver. Both sides negotiate
+/// the transport's h3 ALPN. No HTTP or WebTransport behavior is inferred.
+namespace mspeer
+
+priv fn payload(server: bool) -> Vec<u8> {
+    let start: u64 = if server { 128 } else { 0 }
+    let data: Vec<u8> = []
+    for i in 0..4099 { data.push((start + (i % 127)).to_u8()) }
+    data
+}
+
+priv fn exchange(fd: std.os.Fd, remote: std.sys.SocketAddr, mut c: ulquic.Connection, server: bool, enabled: bool)
+    needs { ulquic.Aws, ulquic.TlsAbi, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio }
+    fails { ulquic.Error, std.sys.IoError } {
+    let deadline = ulnet.millis() + 10000
+    ulnet.handshake_udp(mut c, fd, remote, deadline)?
+    if (c.datagram_limit() != 0) != enabled { fail ulquic.Error.Parameter }
+    let tx = payload(server)
+    let rx = payload(!server)
+    if !server { c.send(0, tx, true)? }
+    c.send(if server { 3 } else { 2 }, tx, true)?
+    if enabled {
+        c.datagram(b"blood", deadline)?
+    } else {
+        let result = try c.datagram(b"blood", deadline)
+        if !(result is .Err(.Unsupported)) { fail ulquic.Error.Parameter }
+    }
+    let bidi: Vec<u8> = []
+    let uni: Vec<u8> = []
+    let bidi_fin = false
+    let uni_fin = false
+    let dgram = false
+    let linger: u64 = 0
+    loop {
+        let now = ulnet.millis()
+        if now >= deadline { fail ulquic.Error.Timeout }
+        for ev in c.take_events() {
+            match ev.kind {
+                .Stream => {
+                    if ev.id == 0 && !bidi_fin {
+                        bidi.push_bytes(ev.data)
+                        if ev.fin {
+                            if bidi != rx { fail ulquic.Error.Protocol }
+                            bidi_fin = true
+                            if server { c.send(0, tx, true)? }
+                        }
+                    } else if ev.id == (if server { 2 } else { 3 }) && !uni_fin {
+                        uni.push_bytes(ev.data)
+                        if ev.fin {
+                            if uni != rx { fail ulquic.Error.Protocol }
+                            uni_fin = true
+                        }
+                    } else { fail ulquic.Error.Protocol }
+                },
+                .Datagram => {
+                    if dgram || ev.data != std.bytes.of_str("msquic") { fail ulquic.Error.Protocol }
+                    dgram = true
+                },
+                .Closed => { if !bidi_fin || !uni_fin || !dgram || ev.code != 0 { fail ulquic.Error.Closed } },
+                _ => fail ulquic.Error.Protocol,
+            }
+        }
+        if bidi_fin && uni_fin && dgram {
+            if linger == 0 { linger = now + 300 }
+            if now >= linger || c.closed() { break }
+        }
+        if c.closed() { fail ulquic.Error.Closed }
+        ulnet.send_udp(mut c, fd, remote, now)?
+        ulnet.recv_udp(mut c, fd, remote, 10)?
+    }
+    std.sys.Stdio.write_out("PASS Blood QUIC v1 server=$server bidi=4099 uni=4099 datagram_rx=true datagram_tx=$enabled\n")?
+}
+
+pub fn main() fails { ulquic.Error, std.sys.IoError } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live,
+              std.sys.Clock.Live, std.sys.Poll.Live, ulquic.Aws, ulquic.TlsAbi } {
+        let args = std.os.args()
+        if args.len() != 5 || (args[0] != "server" && args[0] != "client") ||
+           (args[3] != "on" && args[3] != "off") ||
+           (args[4] != "normal" && args[4] != "repeat") { fail ulquic.Error.Invalid }
+        let server = args[0] == "server"
+        if server && args[4] == "repeat" { fail ulquic.Error.Invalid }
+        let port = std.num.parse_u64(args[1]) catch { _ => fail ulquic.Error.Invalid }
+        if port == 0 || port > 65535 { fail ulquic.Error.Invalid }
+        let addr = std.sys.SocketAddr.localhost(port.to_u16())
+        let base = args[2].clone()
+        let id = ulquic.Identity { server, name: "localhost", chain: "$base/leaf.crt", key_file: "$base/leaf.key", trust: "$base/ca.crt" }
+        let fd = std.sys.bind_udp(if server { addr } else { std.sys.SocketAddr.localhost(0) })?
+        defer std.sys.Net.close_quiet(move fd)
+        if server {
+            std.sys.Stdio.write_out("ready\n")?
+            if !ulnet.readable(fd, 10000)? { fail ulquic.Error.Timeout }
+            let buf = std.bytes.Bytes.new()
+            let info = std.sys.Net.recv_from(fd, mut buf, 65535)?
+            let c = ulquic.Connection.accept(id, buf.view_of(), ulnet.millis())?
+            defer c.destroy()
+            exchange(fd, info.addr, mut c, true, args[3] == "on")?
+        } else {
+            let startup: ulquic.Startup = if args[4] == "repeat" { .RepeatPrefix } else { .Normal }
+            let c = ulquic.Connection.connect(id, ulnet.millis(), startup)?
+            defer c.destroy()
+            exchange(fd, addr, mut c, false, args[3] == "on")?
+        }
+    }
+}

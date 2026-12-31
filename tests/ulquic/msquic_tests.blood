@@ -1,0 +1,242 @@
+// Functional scenario ports from microsoft/msquic v2.6.5, src/test/lib.
+// Use the existing Blood fixtures. MsQuic is a separate test executable.
+// Copyright (c) Microsoft Corporation.
+//
+// MIT License
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED *AS IS*, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+namespace ulquic
+
+// DatagramTest.cpp, QuicTestDatagramNegotiation. Offer the transport
+// parameter in one direction, then reverse the sender and receiver.
+test "MsQuic datagram receive permission is directional" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        for client_can_send in [false, true] {
+            let c = Connection.connect(fixture(false), 0)?
+            defer c.destroy()
+            let s = Connection.accept(fixture(true), first_flight(mut c, 0)?, 0)?
+            defer s.destroy()
+            let now = settle(mut c, mut s, 1)?
+            // Model the peer's opt-out after the authenticated handshake.
+            // The independent fixture negotiates the same condition on wire.
+            if client_can_send { s.state.channels.limits.datagram = 0 }
+            else { c.state.channels.limits.datagram = 0 }
+            assert (c.datagram_limit() != 0) == client_can_send
+            assert (s.datagram_limit() != 0) != client_can_send
+            let a = try c.datagram(b"from client", now + 100)
+            let b = try s.datagram(b"from server", now + 100)
+            if client_can_send {
+                assert a.is_ok() && (b is .Err(.Unsupported))
+            } else {
+                assert (a is .Err(.Unsupported)) && b.is_ok()
+            }
+            c.send(2, [42], true)?
+            s.send(3, [43], true)?
+            let _ = pump(mut c, mut s, now)?
+            let _ = pump(mut s, mut c, now)?
+            let incoming = s.take_events()
+            let replies = c.take_events()
+            assert incoming.len() == (if client_can_send { 2 } else { 1 })
+            assert replies.len() == (if client_can_send { 1 } else { 2 })
+            if client_can_send { assert incoming[0].kind == .Datagram }
+            else { assert replies[0].kind == .Datagram }
+            assert incoming[incoming.len() - 1].data == [42]
+            assert replies[replies.len() - 1].data == [43]
+        }
+    }
+}
+
+// DatagramTest.cpp, QuicTestDatagramSend. Track ACK and selective loss
+// independently from the application delivery.
+test "MsQuic a selectively lost datagram is accounted once and stays lost" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let c = Connection.connect(fixture(false), 0)?
+        defer c.destroy()
+        let s = Connection.accept(fixture(true), first_flight(mut c, 0)?, 0)?
+        defer s.destroy()
+        let now = settle(mut c, mut s, 1)?
+        let before = c.losses()
+        for i in 0..6 {
+            c.datagram([i.to_u8()], now + 1000)?
+            let .Some(packet) = c.transmit(now + i)? else { fail Error.Invalid }
+            if i != 1 { s.receive(packet, now + i)? }
+        }
+        let _ = pump(mut s, mut c, now + 7)?
+        let _ = pump(mut c, mut s, now + 20)?
+        assert c.losses() == before + 1
+        let events = s.take_events()
+        assert events.len() == 5
+        let expected: Vec<u8> = [0, 2, 3, 4, 5]
+        for i in 0..events.len() {
+            assert events[i].kind == .Datagram && events[i].data == [expected[i]]
+        }
+        assert c.ready() && s.ready()
+    }
+}
+
+// DatagramTest.cpp, QuicTestDatagramDrop. Blood uses per-datagram
+// deadlines to cancel ten queued records while sending the other ten.
+test "MsQuic cancel alternate queued datagrams and deliver the others in order" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let c = Connection.connect(fixture(false), 0)?
+        defer c.destroy()
+        let s = Connection.accept(fixture(true), first_flight(mut c, 0)?, 0)?
+        defer s.destroy()
+        let now = settle(mut c, mut s, 1)?
+        for i in 0..20 {
+            c.datagram([i.to_u8()], now + (if i % 2 == 0 { 1 } else { 1000 }))?
+        }
+        let _ = pump(mut c, mut s, now + 1)?
+        let _ = pump(mut s, mut c, now + 2)?
+        let items = s.take_events()
+        assert c.expired_datagrams() == 10 && items.len() == 10
+        for i in 0..10 { assert items[i].kind == .Datagram && items[i].data == [(i * 2 + 1).to_u8()] }
+    }
+}
+
+// DataTest.cpp, QuicTestStreamBlockUnblockConnFlowControl_Bidi and _Unidi.
+test "MsQuic stream opening and connection credit unblock independently in all stream classes" {
+    for server in [false, true] {
+        for uni in [false, true] {
+            let id: u64 = (if server { 1 } else { 0 }) + (if uni { 2 } else { 0 })
+            let c = Channels { server, limits: Limits { total: 200, uni: 500, bidi_remote: 500 } }
+            let space = Space {}
+            let page = Vec.filled<u8>(200, 17)
+            assert (try write_stream(mut c, mut space, id, page, false)) is .Err(.FlowControl)
+            credit(mut c, Frame { kind: if uni { 0x13 } else { 0x12 }, offset: 1 })?
+            write_stream(mut c, mut space, id, page, false)?
+            assert (try write_stream(mut c, mut space, id, [19], true)) is .Err(.FlowControl)
+            assert c.sent == 200 && space.pending.len() == 1
+            credit(mut c, Frame { kind: 0x10, offset: 201 })?
+            write_stream(mut c, mut space, id, [19], true)?
+            assert c.sent == 201 && space.pending.len() == 2 && c.streams[0].ended
+        }
+    }
+}
+
+// DataTest.cpp, QuicTestTinyStreamRecvWindow. Exercise an independent
+// stream while the first stream cannot accept the rest of a write.
+test "MsQuic tiny stream credit retains a blocked suffix" {
+    let c = Channels { server: false, limits: Limits { total: 1024, bidi_streams: 2, bidi_remote: 2 } }
+    let space = Space {}
+    write_stream(mut c, mut space, 0, [1, 2], false)?
+    assert (try write_stream(mut c, mut space, 0, [3, 4], true)) is .Err(.FlowControl)
+    write_stream(mut c, mut space, 4, [5], true)?
+    credit(mut c, Frame { kind: 0x11, id: 0, offset: 3 })?
+    assert (try write_stream(mut c, mut space, 0, [3, 4], true)) is .Err(.FlowControl)
+    assert c.sent == 3 && c.streams[0].sent == 2
+    credit(mut c, Frame { kind: 0x11, id: 0, offset: 4 })?
+    write_stream(mut c, mut space, 0, [3, 4], true)?
+    assert c.sent == 5 && c.streams[0].sent == 4 && c.streams[0].ended
+}
+
+// HandshakeTest.cpp, QuicTestChangeMaxStreamID.
+test "MsQuic raising a peer stream count unblocks only the negotiated class" {
+    for server in [false, true] {
+        let c = Channels { server, limits: Limits { total: 100, uni: 8, bidi_remote: 8 } }
+        let space = Space {}
+        let first: u64 = if server { 1 } else { 0 }
+        for n in 1..6 {
+            let id = first + 4 * (n - 1)
+            assert (try write_stream(mut c, mut space, id, [1], true)) is .Err(.FlowControl)
+            credit(mut c, Frame { kind: 0x12, offset: n })?
+            write_stream(mut c, mut space, id, [1], true)?
+            assert (try write_stream(mut c, mut space, id + 2, [2], true)) is .Err(.FlowControl)
+            credit(mut c, Frame { kind: 0x13, offset: n })?
+            write_stream(mut c, mut space, id + 2, [2], true)?
+            credit(mut c, Frame { kind: 0x12, offset: n - 1 })?
+            assert c.limits.bidi_streams == n && c.limits.uni_streams == n
+        }
+        assert c.sent == 10
+    }
+}
+
+// DataTest.cpp, QuicTestStreamReliableReset and QuicTestStreamReliableResetMultipleSends.
+// Test the behavior using the negotiated RESET_STREAM_AT dialect in Blood.
+test "MsQuic reliable reset preserves a prefix spanning multiple writes" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let c = Connection.connect(fixture(false), 0)?
+        defer c.destroy()
+        let s = Connection.accept(fixture(true), first_flight(mut c, 0)?, 0)?
+        defer s.destroy()
+        let now = settle(mut c, mut s, 1)?
+        c.send(2, [1, 2, 3], false)?
+        c.send(2, [4, 5, 6], false)?
+        c.send(2, [7, 8, 9], false)?
+        assert (try c.reset(2, 71, 10)) is .Err(.Invalid)
+        c.reset(2, 71, 5)?
+        let .Some(first) = c.transmit(now)? else { fail Error.Invalid }
+        let .Some(second) = c.transmit(now)? else { fail Error.Invalid }
+        let .Some(reset) = c.transmit(now)? else { fail Error.Invalid }
+        s.receive(reset, now)?
+        s.receive(second, now)?
+        assert s.take_events().is_empty()
+        s.receive(first, now + 1)?
+        let ev = s.take_events()
+        assert ev.len() == 2 && ev[0].kind == .Stream && ev[0].data == [1, 2, 3, 4, 5]
+        assert ev[1].kind == .Reset && ev[1].code == 71 && ev[1].final_size == 9
+        assert s.state.channels.consumed == 9
+        assert (try c.send(2, [10], false)) is .Err(.Closed)
+    }
+}
+
+// DataTest.cpp, QuicTestStreamAbortConnFlowControl.
+test "MsQuic stream cancellation spends final size only once despite a gap" {
+    let c = Channels { server: true }
+    let space = Space {}
+    let tail = Frame { kind: 14, id: 2, offset: 300, bytes: [10, 11] }
+    receive_stream(mut c, mut space, tail)?
+    assert c.received == 302 && c.consumed == 0 && c.events.is_empty()
+    let end = Frame { kind: 4, id: 2, offset: 400, code: 42 }
+    receive_stream(mut c, mut space, end)?
+    receive_stream(mut c, mut space, tail)?
+    receive_stream(mut c, mut space, end)?
+    assert c.received == 400 && c.consumed == 400
+    assert c.events.len() == 1 && c.events[0].kind == .Reset
+    assert c.events[0].code == 42 && c.events[0].final_size == 400
+}
+
+// Regression from the loss experiment. RFC 9000 section 7.2 requires
+// retaining the source CID of the first valid Initial, even for a pure ACK.
+test "MsQuic an Initial ACK fixes the peer CID through the rest of startup" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let c = Connection.connect(fixture(false), 0)?
+        defer c.destroy()
+        let original = first_flight(mut c, 0)?
+        let s = Connection.accept(fixture(true), original, 0)?
+        defer s.destroy()
+        let other = Connection.accept(fixture(true), original, 0)?
+        defer other.destroy()
+        let _ = pump(mut c, mut s, 0)?
+        s.state.recovery.tokens = 0
+        s.state.recovery.refilled = 0
+        let .Some(ack) = s.transmit(0)? else { fail Error.Invalid }
+        assert ack.len() < MTU && s.state.recovery.in_flight == 0
+        c.receive(ack, 1)?
+        assert c.peer_responded() && c.state.remote == s.state.local
+        assert c.state.remote != other.state.local && !c.ready()
+        let before = c.discarded_packets()
+        let .Some(different) = other.transmit(2)? else { fail Error.Invalid }
+        c.receive(different, 2)?
+        assert c.discarded_packets() == before + 1
+        assert c.state.remote == s.state.local && !c.ready()
+        let _ = settle(mut c, mut s, 10)?
+        assert c.ready() && s.ready()
+    }
+}

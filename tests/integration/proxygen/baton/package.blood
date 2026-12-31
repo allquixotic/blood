@@ -1,0 +1,9 @@
+Package {
+    name: "wtbaton"
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+    deps: [
+        Dep { name: "ulquic", allow_ffi: true, caps: [.Fs, .Random] },
+        Dep { name: "webtransport" },
+        Dep { name: "ulnet", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}

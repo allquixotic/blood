@@ -1,0 +1,302 @@
+namespace webtransport
+
+/// Construct after the driver has authenticated its transport. The first call to
+/// take_output() returns the local control stream or the HTTP/2 connection preface.
+pub fn Session.new(config: Config) -> Session fails { Error } {
+    check_target(config)?
+    if config.profile == .Proxygen && (!config.h3 || !config.server) { fail .Argument }
+    if config.h3 && (!config.reset_stream_at || config.max_datagram == 0) { fail .Requirements }
+    if config.max_datagram > 65535 || config.bidi_streams.to_u64() + config.uni_streams.to_u64() > MAX_STREAMS / 2 {
+        fail .Argument
+    }
+    let c = config.clone()
+    if !c.h3 && c.max_datagram == 0 { c.max_datagram = 1150 }
+    if !c.h3 && c.server && c.profile == .Auto { c.profile = .Current }
+    let local = Limits {
+        data: c.session_window.to_u64(), uni: c.uni_streams.to_u64(), bidi: c.bidi_streams.to_u64(),
+        stream_uni: c.stream_window.to_u64(), stream_local: c.stream_window.to_u64(),
+        stream_remote: c.stream_window.to_u64(),
+    }
+    let s = Session { config: move c, sid: if config.h3 { 0 } else { 1 }, local }
+    if config.h3 { start_h3(mut s)? } else { start_h2(mut s)? }
+    s
+}
+
+pub fn Session.negotiated(s: Session) -> Option<Negotiated> {
+    if !s.connected || s.terminal { return .None }
+    .Some(Negotiated {
+        profile: s.config.profile,
+        draft: if s.config.h3 {
+            if s.config.profile == .Proxygen { 0 }
+            else if s.config.profile == .Previous { 16 }
+            else { DRAFT_H3 }
+        } else if s.config.profile == .Previous { 0 } else { DRAFT_H2 },
+        session_id: s.sid, unreliable: s.config.h3, max_datagram: s.datagram_limit(),
+        reset_stream_at: s.config.h3, flow_control: s.flow,
+        peer_data: s.peer.data, peer_uni: s.peer.uni, peer_bidi: s.peer.bidi,
+    })
+}
+
+pub fn Session.datagram_limit(s: Session) -> u64 {
+    if !s.config.h3 { return s.config.max_datagram }
+    let n = s.sid / 4
+    let prefix: u64 = if n < 64 { 1 } else if n < 16384 { 2 } else if n < 1073741824 { 4 } else { 8 }
+    s.config.max_datagram.saturating_sub(prefix)
+}
+
+pub fn Session.is_connected(s: Session) -> bool { s.connected && !s.closed && !s.terminal && !s.three.connect_stopped }
+pub fn Session.is_draining(s: Session) -> bool { s.draining }
+pub fn Session.is_closed(s: Session) -> bool { s.closed || s.terminal }
+/// A peer CLOSE capsule or a clean end of its CONNECT stream, independently of local close.
+pub fn Session.peer_closed(s: Session) -> bool { s.remote_close }
+/// True once the peer's CONNECT FIN or HTTP/2 END_STREAM has actually arrived.
+pub fn Session.peer_fin(s: Session) -> bool { s.remote_fin }
+
+priv fn ensure_open(s: Session) fails { Error } {
+    if s.closed || s.terminal || s.three.connect_stopped { fail .Closed }
+    if !s.connected { fail .NotConnected }
+}
+
+/// Every queue has both a count limit (including empty records) and a byte limit.
+priv fn queue(mut s: Session, move w: Wire) fails { Error } {
+    if s.output.len() >= MAX_RECORDS || w.data.len() > MAX_PENDING - s.queued { fail .ResourceLimit }
+    s.queued += w.data.len()
+    s.output.push(move w)
+}
+
+priv fn emit(mut s: Session, move e: Event) fails { Error } {
+    if s.events.len() >= MAX_RECORDS || e.data.len() > MAX_PENDING - s.delivered {
+        if e.kind == .Datagram { return }
+        fail .ResourceLimit
+    }
+    s.delivered += e.data.len()
+    s.events.push(move e)
+}
+
+pub fn Session.take_output(mut s: Session) -> Vec<Wire> {
+    s.queued = 0
+    std.mem.take(mut s.output)
+}
+
+pub fn Session.take_events(mut s: Session) -> Vec<Event> {
+    s.delivered = 0
+    std.mem.take(mut s.events)
+}
+
+priv fn send_headers(mut s: Session, status: u64, fin: bool) fails { Error } {
+    let block = pack(s.config, status)
+    if s.config.h3 {
+        let frame = envelope(1, block.view_of())?
+        queue(mut s, Wire { id: s.sid, data: move frame, fin })?
+    } else {
+        h2_frame(mut s, 1, if fin { 5 } else { 4 }, s.sid, block.view_of())?
+    }
+}
+
+priv fn connect(mut s: Session) fails { Error } {
+    if !s.settings || s.config.server || s.requested || s.closed || s.draining { return }
+    if !s.config.h3 {
+        if !s.two.connect { return }
+        if s.two.wt_enabled && s.config.profile != .Previous { s.config.profile = .Current }
+        else if s.two.proxygen && s.config.profile != .Current { s.config.profile = .Previous }
+        else { return }
+        // Freeze the most recently acknowledged settings for this one session.
+        s.peer = s.two.initial
+    }
+    send_headers(mut s, 0, false)?
+    s.requested = true
+}
+
+priv fn headers(mut s: Session, bytes: [u8], fin: bool) fails { Error } {
+    if !s.settings || s.connected || s.closed { fail .Protocol }
+    let fields = unpack(s.config.h3, bytes, mut s.two.dynamic)?
+    let status: u64 = 0
+    if s.config.server {
+        if !s.config.h3 { s.peer = s.two.initial }
+        s.requested = true
+        status = if fin { 400 } else { validate_request(s.config, fields, mut s.peer) }
+        send_headers(mut s, status, status != 200)?
+    } else {
+        if !s.requested { fail .Protocol }
+        status = validate_response(s.config, fields, mut s.peer)?
+        if status < 200 {
+            if fin { fail .Protocol }
+            return
+        }
+    }
+    if status < 200 || status >= 300 {
+        s.closed = true
+        s.three.early.clear()
+        s.three.buffered = 0
+        emit(mut s, Event { kind: .Rejected, code: status, id: s.sid })?
+        if !s.config.server { end_connect(mut s)? }
+        return
+    }
+    s.connected = true
+    emit(mut s, Event { kind: .Connected, code: status, id: s.sid })?
+    if s.config.h3 { replay_early(mut s)? }
+}
+
+priv fn end_connect(mut s: Session) fails { Error } {
+    if s.config.h3 {
+        if !s.three.connect_stopped { queue(mut s, Wire { id: s.sid, fin: true })? }
+    } else {
+        h2_write(mut s, b"", true)?
+    }
+}
+
+priv fn finish(mut s: Session, code: u64, reason: [u8], has_code: bool) fails { Error } {
+    if s.closed { return }
+    s.closed = true
+    if s.config.h3 {
+        for i in 0..s.streams.len() {
+            let st = s.streams[i]
+            if !st.tx_done {
+                queue(mut s, Wire { kind: .ResetAt, id: st.id, code: WT_SESSION_GONE, reliable_size: st.tx_header })?
+            }
+            if !st.rx_done && !st.rx_stop {
+                queue(mut s, Wire { kind: .Stop, id: st.id, code: WT_SESSION_GONE })?
+            }
+        }
+    }
+    emit(mut s, Event { kind: .Closed, id: s.sid, code, data: reason.to_vec(), has_code })?
+}
+
+priv fn remote_finish(mut s: Session, code: u64, reason: [u8]) fails { Error } {
+    if !s.closed {
+        end_connect(mut s)?
+        finish(mut s, code, reason, true)?
+    }
+    s.remote_close = true
+}
+
+priv fn remote_drain(mut s: Session) fails { Error } {
+    if !s.draining && !s.closed {
+        s.draining = true
+        emit(mut s, Event { kind: .Drain, id: s.sid })?
+    }
+}
+
+pub fn Session.drain(mut s: Session) fails { Error } {
+    ensure_open(s)?
+    if !s.draining {
+        send_capsule(mut s, DRAIN, b"", false)?
+        s.draining = true
+    }
+}
+
+pub fn Session.close(mut s: Session, code: u32, reason: str) fails { Error } {
+    ensure_open(s)?
+    if reason.len() > 1024 { fail .Argument }
+    let body: Vec<u8> = []
+    body.push_u32_be(code)
+    body.push_str(reason)
+    send_capsule(mut s, CLOSE, body.view_of(), true)?
+    finish(mut s, code.to_u64(), reason, true)?
+}
+
+/// Pass this code to QUIC CONNECTION_CLOSE on a connection-level H3 error.
+/// H2 draft-16 §3.4 still has unassigned WebTransport error numbers. Use
+/// existing RFC 9113 codes for a stream reset or connection shutdown.
+pub fn Error.transport_code(e: Error, h3: bool) -> u64 {
+    if !h3 {
+        return match e {
+            .Compression => 9, .FlowControl => 3, .ResourceLimit => 11, _ => 1,
+        }
+    }
+    match e {
+        .FlowControl => WT_FLOW_CONTROL_ERROR,
+        .ApplicationProtocol => WT_ALPN_ERROR,
+        .Requirements => WT_REQUIREMENTS_NOT_MET,
+        .CriticalStream => 0x104, .Frame | .Truncated => 0x106, .ResourceLimit => 0x107,
+        .Id => 0x108, .Settings => 0x109, .Headers => 0x10e, .Compression => 0x200,
+        _ => 0x101,
+    }
+}
+
+// Preserve the original receive error if there is no space left for the
+// best-effort shutdown records. The owner must still close the connection.
+priv fn terminate(mut s: Session, e: Error) -> Error {
+    s.terminal = true
+    let code = e.transport_code(s.config.h3)
+    if s.config.h3 {
+        if s.requested && (e == .FlowControl || e == .ApplicationProtocol ||
+            e == .Headers || e == .StreamState || e == .Frame || e == .Truncated) {
+            let error = if e == .Frame || e == .Truncated { 0x10e } else { code }
+            reject_h3(mut s, s.sid, error) catch { Error.ResourceLimit => return e, other => return other }
+        }
+    } else {
+        s.two.pending.clear()
+        s.two.pending_fin = false
+        let body: Vec<u8> = []
+        if s.connected && (e == .FlowControl || e == .StreamState || e == .ApplicationProtocol) {
+            body.push_u32_be(code.to_u32())
+            h2_frame(mut s, 3, 0, s.sid, body.view_of()) catch { Error.ResourceLimit => return e, other => return other }
+        } else {
+            body.push_u32_be(if s.config.server && s.requested { s.sid.to_u32() } else { 0 })
+            body.push_u32_be(code.to_u32())
+            h2_frame(mut s, 7, 0, 0, body.view_of()) catch { Error.ResourceLimit => return e, other => return other }
+        }
+    }
+    e
+}
+
+/// Feed only ordered plaintext. For h3, id is a QUIC stream and fin is its FIN.
+/// For h2, id is zero and fin indicates TLS EOF. A malformed peer cannot resume.
+pub fn Session.receive(mut s: Session, id: u64, data: [u8], fin: bool) fails { Error } {
+    if s.terminal { fail .Closed }
+    if id > MAX_VARINT || (!s.config.h3 && id != 0) { fail .Argument }
+    if data.len() > MAX_PENDING { fail .Argument }
+    if s.config.h3 {
+        receive_h3(mut s, id, data, fin) catch { e => {
+            fail terminate(mut s, e)
+        }}
+    } else {
+        receive_h2(mut s, data, fin) catch { e => {
+            fail terminate(mut s, e)
+        }}
+    }
+}
+
+/// The driver must not put DATAGRAM output on a reliable stream. The HTTP/2
+/// fallback uses a DATAGRAM capsule, and refuses to queue it behind a stalled
+/// connection. On Blocked the application should replace stale movement.
+pub fn Session.datagram(mut s: Session, data: [u8], expires_at: u64 = 0) fails { Error } {
+    ensure_open(s)?
+    if data.len() > s.datagram_limit() { fail .DatagramTooLarge }
+    sendable(s, data.len())?
+    if s.config.h3 {
+        let out = std.bytes.Bytes.new()
+        let _ = encode_varint(s.sid / 4, mut out)?
+        out.push_bytes(data)
+        queue(mut s, Wire { kind: .Datagram, data: out.into_vec(), expires_at })?
+    } else {
+        let capsule = envelope(0, data)?
+        if !s.two.pending.is_empty() || h2_credit(s) < capsule.len() { fail .Blocked }
+        h2_write(mut s, capsule.view_of(), false)?
+    }
+}
+
+pub fn Session.receive_datagram(mut s: Session, data: [u8]) fails { Error } {
+    if !s.config.h3 { fail .Argument }
+    if s.terminal { fail .Closed }
+    if s.closed || s.three.connect_stopped { return }
+    let quarter = decode_varint(data, 0) catch { _ => {
+        s.terminal = true
+        fail .Frame
+    }}
+    if quarter.value >= MAX_STREAM_COUNT {
+        s.terminal = true
+        fail .Id
+    }
+    if data.len() > s.config.max_datagram { return }
+    if !s.connected {
+        if s.three.early.len() < 32 && s.three.buffered + data.len() <= MAX_FRAME {
+            s.three.early.push(Wire { kind: .Datagram, data: data.to_vec() })
+            s.three.buffered += data.len()
+        }
+        return
+    }
+    if quarter.value != s.sid / 4 { return }
+    emit(mut s, Event { kind: .Datagram, data: data[quarter.len..data.len()].to_vec() })?
+}

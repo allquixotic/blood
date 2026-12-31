@@ -1,0 +1,164 @@
+namespace ulquic
+
+// These are opaque AWS-LC pointers. All supported native targets use 64-bit size_t.
+@repr(transparent) @derive(Copy)
+priv struct Digest { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+priv struct Aead { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+priv struct AeadCtx { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+priv struct Cipher { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+priv struct CipherCtx { priv raw: u64 }
+
+/// Only a composition root can supply this provider. No software fallback.
+pub shareable extern service Aws {
+    priv fn sha256() -> Digest = "anomaly_awslc_EVP_sha256"
+    priv fn sha384() -> Digest = "anomaly_awslc_EVP_sha384"
+    priv fn extract(@ptr mut out: [u8], mut n: u64, md: Digest, ikm: [u8], salt: [u8]) -> i32 = "anomaly_awslc_HKDF_extract"
+    priv fn expand(mut out: [u8], md: Digest, prk: [u8], info: [u8]) -> i32 = "anomaly_awslc_HKDF_expand"
+    priv fn aes128() -> Aead = "anomaly_awslc_EVP_aead_aes_128_gcm"
+    priv fn aes256() -> Aead = "anomaly_awslc_EVP_aead_aes_256_gcm"
+    priv fn chacha() -> Aead = "anomaly_awslc_EVP_aead_chacha20_poly1305"
+    priv fn new_aead(aead: Aead, key: [u8], tag: u64) -> Option<AeadCtx> = "anomaly_awslc_EVP_AEAD_CTX_new"
+    priv fn free_aead(ctx: AeadCtx) = "anomaly_awslc_EVP_AEAD_CTX_free"
+    priv fn seal(ctx: AeadCtx, @ptr mut out: [u8], mut n: u64, cap: u64, nonce: [u8], msg: [u8], ad: [u8]) -> i32 = "anomaly_awslc_EVP_AEAD_CTX_seal"
+    priv fn open(ctx: AeadCtx, @ptr mut out: [u8], mut n: u64, cap: u64, nonce: [u8], msg: [u8], ad: [u8]) -> i32 = "anomaly_awslc_EVP_AEAD_CTX_open"
+    priv fn ecb128() -> Cipher = "anomaly_awslc_EVP_aes_128_ecb"
+    priv fn ecb256() -> Cipher = "anomaly_awslc_EVP_aes_256_ecb"
+    priv fn new_cipher() -> Option<CipherCtx> = "anomaly_awslc_EVP_CIPHER_CTX_new"
+    priv fn free_cipher(ctx: CipherCtx) = "anomaly_awslc_EVP_CIPHER_CTX_free"
+    priv fn init_cipher(ctx: CipherCtx, kind: Cipher, @ptr engine: Option<[u8]>, @ptr key: [u8], @ptr iv: Option<[u8]>) -> i32 = "anomaly_awslc_EVP_EncryptInit_ex"
+    priv fn encrypt(ctx: CipherCtx, @ptr mut out: [u8], mut n: i32, @ptr block: [u8], len: i32) -> i32 = "anomaly_awslc_EVP_EncryptUpdate"
+    priv fn chacha_mask(@ptr mut out: [u8], zeros: [u8], @ptr key: [u8], @ptr nonce: [u8], counter: u32) = "anomaly_awslc_CRYPTO_chacha_20"
+    priv fn random(mut out: [u8]) -> i32 = "anomaly_awslc_RAND_bytes"
+    priv fn clear_error() = "anomaly_awslc_ERR_clear_error"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Invalid, Truncated, Limit, Unsupported, Crypto, Discard, Protocol,
+    Parameter, FlowControl, FinalSize, Tls, Certificate, Alpn, Closed, Timeout,
+}
+
+@derive(Copy, Eq)
+priv enum Suite { Aes128, Aes256, ChaCha }
+
+priv struct Keys {
+    suite: Suite
+    key: Vec<u8>
+    iv: Vec<u8>
+    hp: Vec<u8>
+    future: Vec<u8> = []
+}
+
+priv fn wipe_bytes(mut bytes: Vec<u8>) {
+    std.mem.volatile_zero(mut bytes)
+    bytes.clear()
+}
+
+priv fn clear_keys(mut k: Keys) {
+    wipe_bytes(mut k.key)
+    wipe_bytes(mut k.iv)
+    wipe_bytes(mut k.hp)
+    wipe_bytes(mut k.future)
+}
+
+// HKDF-Expand-Label in TLS 1.3 with an empty context (RFC 9001 section 5.1).
+priv fn expand_label(secret: [u8], label: str, length: u64) -> Vec<u8> needs { Aws } fails { Error } {
+    if (secret.len() != 32 && secret.len() != 48) || label.len() > 249 || length > 48 { fail .Invalid }
+    let info = std.bytes.Bytes.with_capacity(label.len() + 10)
+    info.push_u16_be(length.to_u16())
+    info.push_byte((label.len() + 6).to_u8())
+    info.push_str("tls13 ")
+    info.push_str(label)
+    info.push_byte(0)
+    let out: Vec<u8> = Vec.filled(length, 0)
+    let hash = if secret.len() == 48 { Aws.sha384() } else { Aws.sha256() }
+    if Aws.expand(mut out.items.slice_mut(0, length), hash, secret, info.view_of()) != 1 { fail .Crypto }
+    out
+}
+
+priv fn packet_keys(secret: [u8], suite: Suite) -> Keys needs { Aws } fails { Error } {
+    if secret.len() != (if suite == .Aes256 { 48 } else { 32 }) { fail .Invalid }
+    let n: u64 = if suite == .Aes128 { 16 } else { 32 }
+    Keys { suite, key: expand_label(secret, "quic key", n)?,
+           iv: expand_label(secret, "quic iv", 12)?, hp: expand_label(secret, "quic hp", n)? }
+}
+
+priv fn initial_keys(dcid: [u8], server: bool) -> Keys needs { Aws } fails { Error } {
+    if dcid.len() > 20 { fail .Invalid }
+    let salt: Vec<u8> = [0x38,0x76,0x2c,0xf7,0xf5,0x59,0x34,0xb3,0x4d,0x17,
+                         0x9a,0xe6,0xa4,0xc8,0x0c,0xad,0xcc,0xbb,0x7f,0x0a]
+    let root: Vec<u8> = Vec.filled(32, 0)
+    let n: u64 = 0
+    defer wipe_bytes(mut root)
+    if Aws.extract(mut root.items.slice_mut(0, 32), mut n, Aws.sha256(), dcid, salt) != 1 || n != 32 { fail .Crypto }
+    let secret = expand_label(root, if server { "server in" } else { "client in" }, 32)?
+    defer wipe_bytes(mut secret)
+    packet_keys(secret, .Aes128)?
+}
+
+priv fn header_mask(k: Keys, sample: [u8]) -> Vec<u8> needs { Aws } fails { Error } {
+    if sample.len() < 16 || k.hp.len() != (if k.suite == .Aes128 { 16 } else { 32 }) { fail .Invalid }
+    if k.suite == .ChaCha {
+        let zero: Vec<u8> = Vec.filled(5, 0)
+        let mask: Vec<u8> = Vec.filled(5, 0)
+        let counter = sample[0].to_u32() | (sample[1].to_u32() << 8) |
+                      (sample[2].to_u32() << 16) | (sample[3].to_u32() << 24)
+        Aws.chacha_mask(mut mask.items.slice_mut(0, 5), zero, k.hp, sample[4..16], counter)
+        return mask
+    }
+    let .Some(ctx) = Aws.new_cipher() else { fail .Crypto }
+    defer Aws.free_cipher(ctx)
+    let mode = if k.suite == .Aes128 { Aws.ecb128() } else { Aws.ecb256() }
+    if Aws.init_cipher(ctx, mode, .None, k.hp, .None) != 1 { fail .Crypto }
+    let block: Vec<u8> = Vec.filled(32, 0)
+    let n: i32 = 0
+    if Aws.encrypt(ctx, mut block.items.slice_mut(0, 32), mut n, sample, 16) != 1 || n != 16 { fail .Crypto }
+    block.slice(0, 5)
+}
+
+priv fn crypt_payload(k: Keys, encrypt: bool, pn: u64, ad: [u8], data: [u8]) -> Vec<u8> needs { Aws } fails { Error } {
+    if k.iv.len() != 12 || pn >= (1u64 << 62) || data.len() > 65535 { fail .Invalid }
+    if !encrypt && data.len() < 16 { fail .Discard }
+    let nonce = k.iv.clone()
+    for i in 0..8 { nonce[11 - i] = nonce[11 - i] ^ ((pn >> (8 * i)) & 255).to_u8() }
+    let mode = match k.suite { .Aes128 => Aws.aes128(), .Aes256 => Aws.aes256(), .ChaCha => Aws.chacha() }
+    let .Some(ctx) = Aws.new_aead(mode, k.key, 16) else { fail .Crypto }
+    defer Aws.free_aead(ctx)
+    let cap = if encrypt { data.len() + 16 } else { data.len() - 16 }
+    let result: Vec<u8> = Vec.filled(cap, 0)
+    let n: u64 = 0
+    if encrypt {
+        if Aws.seal(ctx, mut result.items.slice_mut(0, cap), mut n, cap, nonce, data, ad) != 1 { fail .Crypto }
+    } else if Aws.open(ctx, mut result.items.slice_mut(0, cap), mut n, cap, nonce, data, ad) != 1 {
+        Aws.clear_error()
+        fail .Discard
+    }
+    if n != cap { fail .Crypto }
+    result
+}
+
+priv fn fresh_id() -> Vec<u8> needs { Aws } fails { Error } {
+    let bytes: Vec<u8> = Vec.filled(8, 0)
+    if Aws.random(mut bytes) != 1 { fail .Crypto }
+    bytes
+}
+
+// RFC 9001 section 5.8. The v1 Retry key and nonce are fixed public values.
+// AWS-LC authenticates the pseudo-packet, including the client's original DCID.
+priv fn verify_retry(original: [u8], packet: [u8]) needs { Aws } fails { Error } {
+    if original.len() > 20 || packet.len() < 17 { fail .Discard }
+    let k = Keys {
+        suite: .Aes128, key: [0xbe,0x0c,0x69,0x0b,0x9f,0x66,0x57,0x5a,0x1d,0x76,0x6b,0x54,0xe3,0x68,0xc8,0x4e],
+        iv: [0x46,0x15,0x99,0xd3,0x5d,0x63,0x2b,0xf2,0x23,0x98,0x25,0xbb], hp: []
+    }
+    let p = packet.len() - 16
+    let ad = std.bytes.Bytes.new()
+    ad.push_byte(original.len().to_u8())
+    ad.push_bytes(original)
+    ad.push_bytes(packet[0..p])
+    let _ = crypt_payload(k, false, 0, ad.view_of(), packet[p..packet.len()])?
+}
