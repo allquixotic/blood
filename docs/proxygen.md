@@ -27,6 +27,7 @@ tools/proxygen/run.sh control
 | samples | H3 server | Coroutine client configured for QUIC v1 | Pass |
 | hq | H2 client | Release CI HQ server | Pass with the HQ application framing described below |
 | hq | H3 client | Release CI HQ server | Pass |
+| hq-source | H2 and H3 client | Unmodified HQ server built from the tag | Pass, same HQ H2 framing |
 | control | H2 and H3, both roles | None | Pass, local sanity checks only |
 
 The sample operator checks the Proxygen checkout revision, builds unmodified
@@ -44,8 +45,9 @@ The operator verifies the ZIP digest before extracting the original HQ executabl
 Two packaged dylibs (glog and libssl) failed macOS signature verification on
 the test host. The operator loads verified, process-local glog and OpenSSL
 bottles for this peer. No system libraries or signing settings are changed.
-When the artifact expires, `tools/proxygen/run.sh hq-source` builds the
-release's own `hq` target from the pinned checkout.
+For a run independent of the artifact lifetime, `tools/proxygen/run.sh hq-source`
+builds the release's own `hq` target from the pinned checkout. This source
+build passed both H2 and H3 on the same Mac.
 
 ## What the tests assert
 

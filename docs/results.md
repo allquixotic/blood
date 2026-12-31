@@ -18,7 +18,7 @@ The session tests grew from 24 to 71. Of the 47 additions, 31 derive from Go, 12
 | [webtransport-go v0.14.0](go-tests.md) | Four sustained runs passed with `tools/net/streams.sh` | Both roles, 640 streams each way, key updates, with and without UDP loss. The Go builder verifies module checksums, version and absence of replacements. |
 | Binding bridge | Six exchanges and one expected refusal with `tools/webtransport/interop.sh` | Blood session over aioquic or Python TLS. pywebtransport lacks a required reset parameter and stops before CONNECT. Excluded from native transport evidence. |
 | [MsQuic v2.6.5](msquic.md) | 12/12 standard, 12/13 strict | This release exposes QUIC, without an HTTP/3 session API. The preview reliable reset dialect differs. The default listener and ordinary client time out if the first client datagram is lost. Server Retry or opt-in client prefix redundancy passed. Connection ID validation stays enabled. |
-| [Proxygen v2026.12.28.00](proxygen.md) | Five live pairings | HQ server on H2 and H3, coroutine server on H2, coroutine client on H2 and a client explicitly configured for QUIC v1 on H3. See the separate sample limitations below. |
+| [Proxygen v2026.12.28.00](proxygen.md) | Five live pairings | Both the verified CI artifact and the source-built HQ server on H2 and H3, coroutine server on H2, coroutine client on H2 and a client explicitly configured for QUIC v1 on H3. See the separate sample limitations below. |
 
 ## Compatibility limits
 
