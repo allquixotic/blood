@@ -111,11 +111,35 @@ os.chdir(stage)
 # then attempts to raise priority to 19, which an unprivileged job cannot do.
 if os.getpriority(os.PRIO_PROCESS, 0) < 8:
     os.nice(8)
+
+
+def refresh_lock(run):
+    import hashlib
+    digest = hashlib.sha256()
+    for p in sorted(staged):
+        if p.name in {"package.blood","workspace.blood"}:
+            digest.update(p.read_bytes())
+    signature = base/"locked"
+    manifest_key = digest.hexdigest()
+    if not signature.exists() or signature.read_text() != manifest_key or not (stage/"package.lock").exists():
+        # The SDK validates an existing dependency graph before doing
+        # a lock. Only discard this worker's derived lock, never a
+        # source package lock, after a manifest or grant change.
+        (stage/"package.lock").unlink(missing_ok=True)
+        if run([sdk,"pkg","lock"]):
+            sys.exit(1)
+        signature.write_text(manifest_key)
+
 cores = os.cpu_count() or 1
 if args[:1] == ["map"] or args[:2] == ["pkg", "search"]:
     # Reading SDK metadata does not invoke LLVM.
     os.environ.update(BLOOD_JOBS="1", BLOOD_THREADS="1")
-    sys.exit(subprocess.run([sdk,*args]).returncode)
+    if args[0] == "map":
+        # map reads the staged workspace even when it is the first command
+        # after an SDK change. Package catalog searches are independent.
+        refresh_lock(lambda cmd: subprocess.run(
+            cmd, pass_fds=(lock.fileno(),), stdout=sys.stderr).returncode)
+    sys.exit(subprocess.run([sdk,*args], pass_fds=(lock.fileno(),)).returncode)
 start = time.monotonic()
 # Serialize admission only. A worker doing many short incremental checks
 # must not repeatedly leapfrog an already queued compile or test.
@@ -177,21 +201,7 @@ try:
         if run([root/"tools/build-callbacks.sh",stage/"src/ulquic",root/"build/rust"]):
             sys.exit(1)
     if args[0] not in {"guide","pkg","--help","--version"}:
-        import hashlib
-        digest = hashlib.sha256()
-        for p in sorted(staged):
-            if p.name in {"package.blood","workspace.blood"}:
-                digest.update(p.read_bytes())
-        signature = base/"locked"
-        manifest_key = digest.hexdigest()
-        if not signature.exists() or signature.read_text() != manifest_key or not (stage/"package.lock").exists():
-            # The SDK validates an existing dependency graph before doing
-            # a lock. Only discard this worker's derived lock, never a
-            # source package lock, after a manifest or grant change.
-            (stage/"package.lock").unlink(missing_ok=True)
-            if run([sdk,"pkg","lock"]):
-                sys.exit(1)
-            signature.write_text(manifest_key)
+        refresh_lock(run)
     sys.exit(run([sdk,*args]))
 finally:
     log("end")
