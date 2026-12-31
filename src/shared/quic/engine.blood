@@ -217,7 +217,7 @@ priv fn accept_packet(mut e: Engine, mut tls: Tls, h: Header, packet: [u8]) need
     }
     e.last_rx = e.last
     e.restart = true
-    if h.level == .Handshake && server && !e.validated {
+    if h.level == .Handshake && server && !e.spaces[0].retired {
         e.validated = true
         discard_space(mut e.spaces[0], mut e.recovery)
     }

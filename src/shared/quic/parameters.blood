@@ -37,7 +37,7 @@ priv fn param(mut b: std.bytes.Bytes, id: u64, value: u64) fails { Error } {
     put(mut b, value)?
 }
 
-priv fn parameters(server: bool, src: [u8], original: [u8]) -> Vec<u8> fails { Error } {
+priv fn parameters(server: bool, src: [u8], original: [u8], retry: [u8] = []) -> Vec<u8> fails { Error } {
     if src.len() > 20 || original.len() > 20 { fail .Invalid }
     let b = std.bytes.Bytes.new()
     if server { param_bytes(mut b, 0, original)? }
@@ -51,6 +51,7 @@ priv fn parameters(server: bool, src: [u8], original: [u8]) -> Vec<u8> fails { E
     param_bytes(mut b, 12, [])?
     param(mut b, 14, 4)?
     param_bytes(mut b, 15, src)?
+    if !retry.is_empty() { param_bytes(mut b, 16, retry)? }
     param_bytes(mut b, RESET_AT, [])?
     param(mut b, 0x20, MTU)?
     std.bytes.Bytes.into_vec(move b)

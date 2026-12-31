@@ -151,14 +151,18 @@ priv fn fresh_id() -> Vec<u8> needs { Aws } fails { Error } {
 // AWS-LC authenticates the pseudo-packet, including the client's original DCID.
 priv fn verify_retry(original: [u8], packet: [u8]) needs { Aws } fails { Error } {
     if original.len() > 20 || packet.len() < 17 { fail .Discard }
+    let p = packet.len() - 16
+    let _ = retry_tag(original, packet[0..p], false, packet[p..packet.len()])?
+}
+
+priv fn retry_tag(original: [u8], header: [u8], seal: bool, tag: [u8]) -> Vec<u8> needs { Aws } fails { Error } {
     let k = Keys {
         suite: .Aes128, key: [0xbe,0x0c,0x69,0x0b,0x9f,0x66,0x57,0x5a,0x1d,0x76,0x6b,0x54,0xe3,0x68,0xc8,0x4e],
         iv: [0x46,0x15,0x99,0xd3,0x5d,0x63,0x2b,0xf2,0x23,0x98,0x25,0xbb], hp: []
     }
-    let p = packet.len() - 16
     let ad = std.bytes.Bytes.new()
     ad.push_byte(original.len().to_u8())
     ad.push_bytes(original)
-    ad.push_bytes(packet[0..p])
-    let _ = crypt_payload(k, false, 0, ad.view_of(), packet[p..packet.len()])?
+    ad.push_bytes(header)
+    crypt_payload(k, seal, 0, ad.view_of(), tag)?
 }

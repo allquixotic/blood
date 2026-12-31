@@ -1,32 +1,5 @@
 namespace ulquic
 
-test "optional Initial redundancy is paced, charged once per packet and survives first loss" {
-    provide { std.sys.Host, TlsAbi, Aws } {
-        let c = Connection.connect(fixture(false), 0, .RepeatPrefix)?
-        defer c.destroy()
-        let fragments = (c.state.spaces[0].sent_crypto + 895) / 896
-        let extra: u64 = if fragments > 1 { 1 } else { 0 }
-        assert c.state.spaces[0].pending.len() == fragments + extra
-        let first = first_flight(mut c, 0)?
-        if fragments > 1 {
-            let second = first_flight(mut c, 0)?
-            assert first != second && c.state.spaces[0].next == 2
-            assert c.state.recovery.in_flight == 2 * MTU
-            let packets = c.state.spaces[0].outstanding
-            assert packets[0].payload.data == packets[1].payload.data
-            assert !packets[0].payload.reliable && packets[1].payload.reliable
-            let s = Connection.accept(fixture(true), second, 0)?
-            defer s.destroy()
-            let _ = settle(mut c, mut s, 1)?
-            assert c.ready() && s.ready()
-        } else {
-            let s = Connection.accept(fixture(true), first, 0)?
-            defer s.destroy()
-            let _ = settle(mut c, mut s, 1)?
-        }
-    }
-}
-
 test "normal startup queues only the original ClientHello" {
     provide { std.sys.Host, TlsAbi, Aws } {
         let c = Connection.connect(fixture(false), 0)?

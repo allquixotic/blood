@@ -1,0 +1,59 @@
+namespace ulquic
+
+test "stateless Retry binds the path and original CID and completes a real TLS handshake" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let key = RetryKey.new()?
+        defer key.destroy()
+        let other = RetryKey.new()?
+        defer other.destroy()
+        let c = Connection.connect(fixture(false), 0)?
+        defer c.destroy()
+        let addr = std.sys.SocketAddr.localhost(8888)
+        let first = first_flight(mut c, 0)?
+        let .Some(reply) = key.challenge(first, addr, 1)? else { fail Error.Invalid }
+        assert reply.len() < first.len()
+        assert !c.peer_responded()
+        c.receive(reply, 2)?
+        assert c.peer_responded() && !c.ready()
+        let retried = first_flight(mut c, 2)?
+        assert key.challenge(retried, addr, 3)?.is_none()
+        let h = inspect(retried, 8)?
+        assert h.dst != c.state.original && !h.token.is_empty()
+        assert validate_token(key, h, addr, 3)? == c.state.original
+        assert (try validate_token(other, h, addr, 3)) is .Err(.Discard)
+        assert (try validate_token(key, h, addr.with_port(8889), 3)) is .Err(.Discard)
+        assert (try validate_token(key, h, std.sys.SocketAddr.localhost_v6(8888), 3)) is .Err(.Discard)
+        assert (try validate_token(key, h, addr, 0)) is .Err(.Discard)
+        assert (try validate_token(key, h, addr, 10002)) is .Err(.Discard)
+        h.dst[0] = h.dst[0] ^ 1
+        assert (try validate_token(key, h, addr, 3)) is .Err(.Discard)
+        h.dst[0] = h.dst[0] ^ 1
+        h.src[0] = h.src[0] ^ 1
+        assert (try validate_token(key, h, addr, 3)) is .Err(.Discard)
+        let s = Connection.accept_retry(fixture(true), retried, addr, 3, key)?
+        defer s.destroy()
+        assert s.state.validated
+        let _ = settle(mut c, mut s, 4)?
+        assert c.confirmed() && s.confirmed() && s.state.spaces[0].retired
+    }
+}
+
+test "Retry survives reordering of fragmented Initials and repeated responses" {
+    provide { std.sys.Host, TlsAbi, Aws } {
+        let key = RetryKey.new()?
+        defer key.destroy()
+        let c = Connection.connect(fixture(false), 0)?
+        defer c.destroy()
+        let addr = std.sys.SocketAddr.localhost_v6(80)
+        let first = first_flight(mut c, 0)?
+        let last = c.transmit(0)? ?? first.clone()
+        let .Some(reply) = key.challenge(last, addr, 1)? else { fail Error.Invalid }
+        let .Some(earlier) = key.challenge(first, addr, 1)? else { fail Error.Invalid }
+        c.receive(reply, 2)?
+        c.receive(earlier, 2)?
+        let s = Connection.accept_retry(fixture(true), first_flight(mut c, 3)?, addr, 3, key)?
+        defer s.destroy()
+        let _ = settle(mut c, mut s, 4)?
+        assert c.ready() && s.ready()
+    }
+}

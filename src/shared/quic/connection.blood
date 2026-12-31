@@ -7,13 +7,7 @@ pub linear struct Connection {
     priv state: Engine
 }
 
-/// RepeatPrefix sends one extra padded Initial when the ClientHello spans
-/// multiple packets. This can help peers that need the first fragment to
-/// establish a stable connection ID. It costs one MTU even on a healthy path.
-@derive(Copy, Eq, Show)
-pub enum Startup { Normal, RepeatPrefix }
-
-pub fn Connection.connect(id: Identity, now: u64, startup: Startup = .Normal) -> Connection needs { Aws, TlsAbi, std.sys.Fs } fails { Error } {
+pub fn Connection.connect(id: Identity, now: u64) -> Connection needs { Aws, TlsAbi, std.sys.Fs } fails { Error } {
     if id.server || now > MAX_INT { fail .Invalid }
     let local = fresh_id()?
     let original = fresh_id()?
@@ -26,32 +20,37 @@ pub fn Connection.connect(id: Identity, now: u64, startup: Startup = .Normal) ->
     }
     feed_crypto(mut tls, .Initial, [])?
     sync_tls(mut state, tls)?
-    if startup == .RepeatPrefix && state.spaces[0].pending.len() > 1 {
-        let .Some(head) = state.spaces[0].pending.front() else { fail .Invalid }
-        // Schedule through normal congestion control and packet protection.
-        // Only the original is eligible for loss recovery and Retry.
-        let duplicate = head.to_owned()
-        duplicate.reliable = false
-        state.spaces[0].pending.push_front(move duplicate)
-    }
     Connection { tls, state }
 }
 
 /// Validate the first Initial before allocating TLS state or touching a certificate.
 /// The Initial is consumed by this call. Subsequent datagrams go to receive().
 pub fn Connection.accept(id: Identity, first: [u8], now: u64) -> Connection needs { Aws, TlsAbi, std.sys.Fs } fails { Error } {
-    if !id.server || now > MAX_INT { fail .Invalid }
+    let h = inspect_initial(first, now)?
+    if !h.token.is_empty() { fail .Discard }
+    accept_initial(id, first, now, h, h.dst, false)?
+}
+
+priv fn inspect_initial(first: [u8], now: u64) -> Header fails { Error } {
+    if now > MAX_INT { fail .Invalid }
     if first.len() < MTU { fail .Discard }
     let h = inspect(first, 8)?
-    if h.level != .Initial || h.retry || h.dst.len() < 8 || !h.token.is_empty() { fail .Discard }
+    if h.level != .Initial || h.retry || h.dst.len() < 8 { fail .Discard }
+    h
+}
+
+priv fn accept_initial(id: Identity, first: [u8], now: u64, h: Header, original: [u8], retried: bool)
+    -> Connection needs { Aws, TlsAbi, std.sys.Fs } fails { Error } {
+    if !id.server { fail .Invalid }
     let initial = start_space(h.dst, true)?
     let .Some(read) = initial.read else { fail .Crypto }
     let _ = open_packet(read, first, h, 0)?
     let local = fresh_id()?
-    let tls = Tls.new(id, true, parameters(true, local, h.dst)?)?
+    let retry: Vec<u8> = if retried { h.dst.clone() } else { [] }
+    let tls = Tls.new(id, true, parameters(true, local, original, retry)?)?
     let state = Engine {
         spaces: [initial, Space {}, Space {}], channels: Channels { server: true },
-        local, remote: h.src, original: h.dst, last: now, last_rx: now, last_tx: now
+        local, remote: h.src.clone(), original: h.dst.clone(), validated: retried, last: now, last_rx: now, last_tx: now
     }
     let c = Connection { tls, state }
     errdefer c.destroy()

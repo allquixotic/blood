@@ -1,0 +1,86 @@
+namespace ulquic
+
+/// One key per listener. Keep it for overlapping attempts, then destroy it
+/// on listener shutdown. Token time is the same monotonic clock as connect.
+pub linear struct RetryKey { priv secret: Vec<u8> }
+
+pub fn RetryKey.new() -> RetryKey needs { Aws } fails { Error } {
+    let secret: Vec<u8> = Vec.filled(32, 0)
+    if Aws.random(mut secret) != 1 { wipe_bytes(mut secret); fail .Crypto }
+    RetryKey { secret: move secret }
+}
+
+pub fn RetryKey.destroy(move key: RetryKey) {
+    let RetryKey { secret } = move key
+    wipe_bytes(mut secret)
+}
+
+// RFC 9000 section 8.1.4. Bind address (including port and IPv6 scope),
+// client SCID and Retry SCID. The token uses a fresh AWS-LC GCM nonce and
+// encrypts the issue time and ODCID. The public Retry tag is separate.
+priv fn token_context(addr: std.sys.SocketAddr, client: [u8], retry: [u8]) -> Vec<u8> {
+    let context = std.bytes.Bytes.new()
+    context.push_str("QUIC v1 Retry")
+    context.push_byte(client.len().to_u8())
+    context.push_bytes(client)
+    context.push_byte(retry.len().to_u8())
+    context.push_bytes(retry)
+    context.push_str(addr.text())
+    context.into_vec()
+}
+
+priv fn seal_token(key: RetryKey, h: Header, addr: std.sys.SocketAddr, retry: [u8], now: u64)
+    -> Vec<u8> needs { Aws } fails { Error } {
+    let nonce: Vec<u8> = Vec.filled(12, 0)
+    if Aws.random(mut nonce) != 1 { fail .Crypto }
+    let k = Keys { suite: .Aes256, key: key.secret.clone(), iv: nonce.clone(), hp: [] }
+    defer clear_keys(mut k)
+    let plain: Vec<u8> = []
+    plain.push_u64_be(now)
+    plain.push_bytes(h.dst)
+    nonce.push_bytes(crypt_payload(k, true, 0, token_context(addr, h.src, retry), plain)?)
+    nonce
+}
+
+priv fn validate_token(key: RetryKey, h: Header, addr: std.sys.SocketAddr, now: u64)
+    -> Vec<u8> needs { Aws } fails { Error } {
+    let n = h.token.len()
+    if n < 44 || n > 56 || h.dst.len() != 8 { fail .Discard }
+    let k = Keys { suite: .Aes256, key: key.secret.clone(), iv: h.token.slice(0, 12), hp: [] }
+    defer clear_keys(mut k)
+    let plain = crypt_payload(k, false, 0, token_context(addr, h.src, h.dst), h.token.view_range(12, n))?
+    let issued = std.bytes.load_u64_be(plain, 0)
+    if now < issued || now - issued > 10000 { fail .Discard }
+    plain.slice(8, plain.len())
+}
+
+/// On a Retry listener, call before accept_retry for unknown endpoints.
+/// Send Some only to addr. None requires accept_retry to validate the token.
+/// Never fall back to accepting an invalid token as an ordinary connection.
+pub fn RetryKey.challenge(key: RetryKey, first: [u8], addr: std.sys.SocketAddr, now: u64)
+    -> Option<Vec<u8>> needs { Aws } fails { Error } {
+    let h = inspect_initial(first, now)?
+    if !h.token.is_empty() { return .None }
+    let retry = fresh_id()?
+    if retry == h.dst { fail .Discard }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0xf0)
+    out.push_u32_be(VERSION)
+    out.push_byte(h.src.len().to_u8())
+    out.push_bytes(h.src)
+    out.push_byte(retry.len().to_u8())
+    out.push_bytes(retry)
+    out.push_bytes(seal_token(key, h, addr, retry, now)?)
+    let tag = retry_tag(h.dst, out.view_of(), true, [])?
+    out.push_bytes(tag)
+    .Some(out.into_vec())
+}
+
+/// Admit only a v1 Initial carrying a valid Retry token for this address.
+/// The token authenticates the path, never the application identity.
+pub fn Connection.accept_retry(id: Identity, first: [u8], addr: std.sys.SocketAddr, now: u64, key: RetryKey)
+    -> Connection needs { Aws, TlsAbi, std.sys.Fs } fails { Error } {
+    let h = inspect_initial(first, now)?
+    let original = validate_token(key, h, addr, now)?
+    accept_initial(id, first, now, h, original, true)?
+}
