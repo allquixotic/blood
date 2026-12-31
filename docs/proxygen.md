@@ -7,9 +7,9 @@ one IPv4 loopback TCP or UDP port per run. No service, device or game data is ne
 
 ## Reproduce on an Apple Silicon Mac
 
-Set up the workspace SDK and AWS-LC first. The operators use Bash, Python 3, Git,
-OpenSSL for the temporary certificate, lsof for the test process's own listen
-sockets and standard macOS command-line tools. The source builds also need CMake,
+For the integration suite, set up the workspace SDK and AWS-LC first. The
+operators use Bash, Python 3.9+, Git, OpenSSL for the temporary certificate
+and standard macOS command-line tools. The source builds also need CMake,
 Ninja and Apple Clang with C++20 support. The pinned arm64 Golden Gate bottles
 require a compatible macOS SDK and runtime.
 
@@ -88,13 +88,17 @@ omission. Both the H2 compatibility mode and this H3 exception report draft 0.
 
 * The non-coroutine HQ H2 server calls `writeDatagram` in both
   [H2WtSession::frameDatagram and WebTransportWriteLoop](https://github.com/meta/proxygen/blob/v2026.12.28.00/proxygen/lib/http/webtransport/WebTransportSession.cpp).
-  Only the HQ H2 test application expects an additional `00 43 eb` inside
-  the datagram sent by this server. The transport preserves those bytes.
+  Only the `hq` and `hq-source` compatibility runs accept the additional
+  `00 43 eb` inside a datagram, and only for an exact match to the expected
+  application bytes. They print a compatibility note. The transport preserves
+  every received byte because a real application could use that same prefix.
   The coroutine H2 exchange verifies ordinary single encapsulation.
 * The release's H3 coroutine client defaults to mvfst's private version
   `0xfaceb002`. In the `stock` diagnostic the Blood server responds with
   a stateless QUIC Version Negotiation packet offering v1. The client exits
-  with `Received version negotiation packet` and does not retry.
+  with `Received version negotiation packet` and does not retry. This is
+  a client configuration limit. [RFC 9000 §6.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-6.2)
+  does not require a client to start another connection with a different version.
   The extra client target builds a separate copy of
   [HTTPCoroConnector.cpp](https://github.com/meta/proxygen/blob/v2026.12.28.00/proxygen/lib/http/coro/client/HTTPCoroConnector.cpp)
   with one call to `setSupportedVersions({quic::QuicVersion::QUIC_V1})`
@@ -107,13 +111,37 @@ omission. Both the H2 compatibility mode and this H3 exception report draft 0.
   unmodified Meta coroutine samples. See [HTTPQuicCoroSession::onNewBidirectionalStream](https://github.com/meta/proxygen/blob/v2026.12.28.00/proxygen/lib/http/coro/HTTPCoroSession.cpp#L2770).
   The release's HQ H3 server completes the same sequence with Blood.
 
-Run `tools/proxygen/run.sh stock` for these three unresolved H3 cases. This
-diagnostic returns nonzero on failure and preserves both endpoint logs under
-`build/proxygen/stock-*`. Select `--native neither` to reproduce the upstream
-pair alone, or `--native client` and `--native server` to exercise each Blood role.
-The tests establish compatibility for the combinations in the table. They do
-not demonstrate general release parity, every QUIC version, migration or
-non-loopback behavior.
+## Strict diagnostics
+
+```sh
+tools/proxygen/run.sh stock
+```
+
+The strict operator returns nonzero on failure, preserves both endpoints'
+logs under `build/proxygen/stock*` and runs four checks on these release
+binaries. Select a row with `--route` and `--native`.
+
+| Route | Native role | Observed failure |
+| --- | --- | --- |
+| h2 | client | HQ H2 sends 1,006 application bytes instead of 1,003. Strict mode rejects the nested DATAGRAM. |
+| h3 | neither | The unmodified coroutine server rejects the unmodified coroutine client's `40 41 00` with H3_FRAME_UNEXPECTED. |
+| h3 | client | Same server, same rejected prefix and HTTP/3 error with Blood as client. |
+| h3 | server | Default Meta client selects `0xfaceb002` and exits on the v1 offer. This happens before WebTransport negotiation. |
+
+To isolate the two server defects without Blood, run each command separately.
+
+```sh
+tools/proxygen/reproduce.sh h2
+tools/proxygen/reproduce.sh h3
+```
+
+Each command runs an unmodified control before checking for the specific
+failure. Both returned 1 for a reproduced defect. See the [standalone script,
+wire evidence and specification references](../reproducers/proxygen/README.md)
+for details. The H2 test uses a Python standard library client, and the H3
+test uses the unmodified Meta client against both servers. The successful
+pairings above do not establish compatibility across every QUIC version,
+migration scenario or non-loopback path.
 
 The Apple Clang exception applies only to this external test peer. FTLC 0.5.10
 could not compile the full Folly C++20 dependency path on this Mac. These

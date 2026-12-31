@@ -24,7 +24,9 @@ cmake -G Ninja -S peer-cmake -B apple -DCMAKE_CXX_STANDARD=20 -DCMAKE_BUILD_TYPE
 targets=(batonserver batonclient)
 if [[ "${1:-samples}" == samples ]]; then targets+=(batonclientv1); fi
 if [[ "${1:-samples}" == hq-source ]]; then targets=(hq); fi
+if [[ "${1:-samples}" == stock || "${1:-samples}" == reproduce ]]; then targets+=(hq); fi
 nice -n 12 ninja -j "${PROXYGEN_JOBS:-3}" -C apple "${targets[@]}"
+if [[ "${1:-samples}" == reproduce ]]; then exit 0; fi
 f=src/proxygen/lib/http/codec/webtransport
 SDKROOT="$(xcrun --show-sdk-path)" nice -n 12 "$CXX" \
     -I"$PWD/prefix/include" -I"$PWD/src" -I"$PWD/apple/proxygen/generated" \

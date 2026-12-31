@@ -80,13 +80,15 @@ priv fn step(mut x: Exchange, mut s: webtransport.Session) -> bool
             },
             .Datagram => {
                 let expected = message(if x.server { 246 } else { 245 }, true)
-                // HQ's non-coroutine H2 sample wraps outbound datagrams twice.
-                // Only this endpoint expects an inner 0x00 capsule, length 1003.
-                if x.hq_h2 {
+                if e.data != expected {
+                    // HQ H2 wraps outbound datagrams twice. Accept this exact
+                    // payload only in explicit HQ sample compatibility runs.
                     let wrapped = b"\x00\x43\xeb".to_vec()
                     wrapped.push_bytes(expected.view_of())
                     if e.data != wrapped { fail webtransport.Error.Protocol }
-                } else if e.data != expected { fail webtransport.Error.Protocol }
+                    std.sys.Stdio.write_out("nested DATAGRAM payload=1006 expected=1003\n")?
+                    if !x.hq_h2 { fail webtransport.Error.Protocol }
+                }
                 x.packets += 1
             },
             .Drain => {},

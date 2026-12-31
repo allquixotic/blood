@@ -24,9 +24,11 @@ def free_port():
 async def pair(binding, blood, sample):
     port = free_port()
     label = f"{sample}-{binding}-blood-{blood}"
-    children = {}
-    hq = sample in ("hq", "hq-source")
-    fixture = "hq" if hq else "control" if sample == "control" else "proxygen"
+    children, logs = {}, {}
+    hq = sample in ("hq", "hq-source", "stock-hq")
+    fixture = "control" if sample == "control" else "proxygen"
+    if hq and sample != "stock-hq":
+        fixture = "hq"
 
     async def start(role):
         native = blood == "both" or role == blood
@@ -38,7 +40,7 @@ async def pair(binding, blood, sample):
             exe = BASE / "apple" / ("baton" + role)
             if sample == "proxygen-v1" and role == "client":
                 exe = BASE / "apple/batonclientv1"
-            if sample == "hq-source":
+            if sample in ("hq-source", "stock-hq"):
                 exe = BASE / "apple/proxygen/proxygen/httpserver/hq"
             if sample == "hq":
                 exe = BASE / "mac/bin/hq"
@@ -63,6 +65,8 @@ async def pair(binding, blood, sample):
     async def collect(role):
         proc = children[role]
         result, _ = await proc.communicate()
+        result = logs.get(role, b"") + result
+        logs[role] = result
         (BASE / f"{label}-{role}.log").write_bytes(result)
         # HQ's H2 thread explicitly raises SIGINT after shutdown.
         stopped = hq and role == "server" and proc.returncode == -signal.SIGINT
@@ -82,43 +86,65 @@ async def pair(binding, blood, sample):
                 raise RuntimeError(f"{label} missing independent server confirmation: {received!r}")
 
     async def wait_listener(server):
-        # Check our own child's listen sockets without opening a second
-        # connection to the sample. Each server binds both sockets at start.
-        while server.returncode is None:
-            probe = await asyncio.create_subprocess_exec(
-                "lsof", "-nP", "-a", "-p", str(server.pid), "-i", "-Fn",
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-            out, _ = await probe.communicate()
-            names = out.splitlines()
-            if names.count(f"n127.0.0.1:{port}".encode()) >= 2:
+        # Both samples log their own startup under --v=3. Wait for the
+        # requested address as well as the marker to avoid a startup race.
+        ready = b"HQ server started at:" if hq else b"Socket max reads per event set to"
+        address = f"On VipID=127.0.0.1:{port}".encode()
+        logs["server"] = b""
+        while line := await server.stdout.readline():
+            logs["server"] += line
+            if ready in logs["server"] and address in logs["server"]:
                 return
-            await asyncio.sleep(0.1)
         await collect("server")
         raise RuntimeError(f"{label} sample server exited before client")
 
-    readers = []
+    async def exchange():
+        readers = []
+        try:
+            server = await start("server")
+            if blood in ("client", "neither"):
+                await asyncio.wait_for(wait_listener(server), 15)
+            elif await asyncio.wait_for(server.stdout.readline(), 8) != b"ready\n":
+                raise RuntimeError(f"{label} native server failed to start")
+            readers.append(asyncio.create_task(collect("server")))
+            await start("client")
+            readers.append(asyncio.create_task(collect("client")))
+            if blood in ("client", "neither"):
+                await asyncio.wait_for(asyncio.shield(readers[1]), 20)
+                server.send_signal(signal.SIGINT)
+                await asyncio.wait_for(asyncio.shield(readers[0]), 8)
+            else:
+                # Retain both diagnostics, including the client's receipt of a
+                # Version Negotiation packet after the native listener stops.
+                results = await asyncio.wait_for(
+                    asyncio.gather(*map(asyncio.shield, readers), return_exceptions=True), 22)
+                for result in results:
+                    if isinstance(result, Exception):
+                        raise result
+            note = " (HQ nested DATAGRAM compatibility)" if (
+                b"nested DATAGRAM" in logs["client"]) else ""
+            print("PASS", label + note, flush=True)
+        finally:
+            for proc in children.values():
+                if proc.returncode is None:
+                    proc.kill()
+            await asyncio.gather(*readers, return_exceptions=True)
+            await asyncio.gather(*(proc.wait() for proc in children.values()))
     try:
-        server = await start("server")
-        if blood in ("client", "neither"):
-            await asyncio.wait_for(wait_listener(server), 15)
-        elif await asyncio.wait_for(server.stdout.readline(), 8) != b"ready\n":
-            raise RuntimeError(f"{label} native server failed to start")
-        readers.append(asyncio.create_task(collect("server")))
-        await start("client")
-        readers.append(asyncio.create_task(collect("client")))
-        if blood in ("client", "neither"):
-            await asyncio.wait_for(asyncio.shield(readers[1]), 20)
-            server.send_signal(signal.SIGINT)
-            await asyncio.wait_for(asyncio.shield(readers[0]), 8)
-        else:
-            await asyncio.wait_for(asyncio.gather(*map(asyncio.shield, readers)), 22)
-        print("PASS", label, flush=True)
-    finally:
-        for proc in children.values():
-            if proc.returncode is None:
-                proc.kill()
-        await asyncio.gather(*readers, return_exceptions=True)
-        await asyncio.gather(*(proc.wait() for proc in children.values()))
+        await exchange()
+    except Exception as exc:
+        # Preserve strict failures. A recognizable diagnostic explains the
+        # stage reached, but a missing or different failure stays unexpected.
+        srv, cli = logs.get("server", b""), logs.get("client", b"")
+        if sample == "stock-hq" and b"nested DATAGRAM payload=1006 expected=1003" in cli:
+            raise RuntimeError("HQ H2 emitted a nested DATAGRAM, 1006 payload bytes instead of 1003") from exc
+        if sample == "stock" and b"unsupported QUIC version 4207849474" in srv and (
+                b"Received version negotiation packet" in cli):
+            raise RuntimeError("client configuration: MVFST 0xfaceb002, no retry after a QUIC v1 offer") from exc
+        if sample == "stock" and b"httpError=261" in srv and re.search(
+                rb"control-frame-on-request-stream .*with ingress=\n.*00000000\s+40 41 00\b", srv):
+            raise RuntimeError("Coro H3 server rejected WT_STREAM preface 40 41 00 as H3_FRAME_UNEXPECTED") from exc
+        raise
 
 
 async def main():
@@ -132,9 +158,9 @@ async def main():
         cases = [("h2", "client", "proxygen"), ("h2", "server", "proxygen"),
                  ("h3", "server", "proxygen-v1")]
     elif args.mode == "stock":
-        # All three diagnostics run unmodified stock coroutine binaries.
-        # No expected-failure logic converts errors into a passing verdict.
-        cases = [("h3", role, "stock") for role in ("neither", "client", "server")]
+        # No duplicate capsule accommodation or QUIC v1 connector override.
+        cases = [("h2", "client", "stock-hq")]
+        cases += [("h3", role, "stock") for role in ("neither", "client", "server")]
     else:
         role = "both" if args.mode == "control" else "client"
         cases = [(binding, role, args.mode) for binding in ("h2", "h3")]
