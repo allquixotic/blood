@@ -32,3 +32,16 @@ priv fn replace_buf_val<V>(mut values: buf<V>, vid: u32, move val: V) -> V {
     values.swap(vid.to_u64(), last)
     values.pop()
 }
+
+/// Replaces `values[vid]` with `val`, returning the old value only when `keep_old` is `true`.
+/// Discarding overwrites call `std.buf.set` in place so full buffers never reallocate.
+@inline
+priv fn overwrite_buf_val<V>(
+    mut values: buf<V>, vid: u32, move val: V, keep_old: bool,
+) -> Option<V> {
+    if !keep_old {
+        values.set(vid.to_u64(), move val)
+        return .None
+    }
+    .Some(replace_buf_val(mut values, vid, move val))
+}
