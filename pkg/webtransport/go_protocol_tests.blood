@@ -1,0 +1,281 @@
+// Adapted from quic-go/webtransport-go v0.14.0. See the upstream test names
+// below. These are Blood protocol tests. The independent Go peer runs separately.
+// Copyright 2022 Marten Seemann
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this
+// software and associated documentation files (the "Software"), to deal in the Software
+// without restriction, including without limitation the rights to use, copy, modify, merge,
+// publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+// to whom the Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all copies or
+// substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+// PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+// FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+
+namespace webtransport
+
+// transport_test.go, TestClientInvalidSettingsHandling, plus a positive
+// control for the current HTTP/3 setting.
+test "webtransport-go H3 client requires all three advertised capabilities" {
+    for disabled in 0..5 {
+        let config = config_for(true, false)
+        config.profile = .Current
+        let c = Session.new(config)?
+        let _ = c.take_output()
+        let frame: Vec<u8> = [0, 4, 9, 8, 1, 0x33, 1, 0xa0, 0xb8, 0x93, 0x3b, 1]
+        if disabled == 1 { frame[4] = 0 }
+        if disabled == 2 { frame[6] = 0 }
+        if disabled == 3 { frame[11] = 0 }
+        if disabled == 4 { frame = [0, 4, 9, 8, 1, 0x33, 1, 0xac, 0x7c, 0xf0, 0x00, 1] }
+        let response = try c.receive(3, frame.view_of(), false)
+        let output = c.take_output()
+        if disabled == 0 {
+            assert response.is_ok() && !c.is_closed()
+            assert output.len() == 1 && output[0].id == 0 && output[0].data[0] == 1
+        } else {
+            assert response is .Err(.Requirements)
+            assert c.is_closed() && output.is_empty()
+        }
+    }
+}
+
+// config_test.go, TestConfigNegotiatesFlowControl. Zero is explicit here.
+test "webtransport-go asymmetric flow control settings in both directions" {
+    for i in 0..4 {
+        let a = config_for(true, false)
+        a.bidi_streams = if i == 1 { 0 } else { 10 }
+        a.uni_streams = 0
+        a.session_window = if i == 1 { 0 } else { 20 }
+        let b = config_for(true, true)
+        b.bidi_streams = if i >= 2 { 0 } else { 3 }
+        b.uni_streams = if i >= 2 { 0 } else { 4 }
+        b.session_window = if i == 2 { 0 } else { 5 }
+        let c = Session.new(a)?
+        let s = Session.new(b)?
+        establish(mut c, mut s, true)?
+        let .Some(x) = c.negotiated() else { fail Error.Protocol }
+        let .Some(y) = s.negotiated() else { fail Error.Protocol }
+        assert x.flow_control == (i == 0 || i == 3) && x.flow_control == y.flow_control
+        assert x.peer_bidi == b.bidi_streams.to_u64() && y.peer_bidi == a.bidi_streams.to_u64()
+        assert x.peer_uni == b.uni_streams.to_u64() && y.peer_uni == 0
+        assert x.peer_data == b.session_window.to_u64() && y.peer_data == a.session_window.to_u64()
+    }
+}
+
+// errors_test.go, TestErrorCodeRoundTrip, with reproducible samples.
+test "webtransport-go 10000 stream error code round trips" {
+    for i in 0..10000 {
+        let n = ((i * 2654435761) % 4294967296).to_u32()
+        let code = h3_error(n)
+        assert (code - 0x21) % 31 != 0
+        assert application_error(code) == .Some(n)
+    }
+}
+
+// errors_test.go, TestErrorCodeConversionErrors.
+test "webtransport-go stream error boundaries and reserved values" {
+    let first: u64 = 0x52e4a40fa8db
+    let last: u64 = 0x52e5ac983162
+    assert application_error(first) == .Some(0)
+    assert application_error(last) == .Some(0xffff_ffff)
+    assert application_error(first - 1).is_none() && application_error(last + 1).is_none()
+    let reserved: u64 = 0
+    for code in first..first + 10000 {
+        if (code - 0x21) % 31 == 0 {
+            assert application_error(code).is_none()
+            reserved += 1
+        }
+    }
+    assert reserved > 300
+}
+
+// session_test.go, TestMaxStreamsCapsuleDecreaseClosesSession.
+// DATA containing WT_MAX_STREAMS_BIDI(42) followed by a decrease to 41.
+test "webtransport-go a lower bidi stream grant closes with WT_FLOW_CONTROL_ERROR" {
+    let c = Session.new(config_for(true, false))?
+    let s = Session.new(config_for(true, true))?
+    establish(mut c, mut s, false)?
+    c.receive(0, b"\x00\x06\x99\x0b\x4d\x3f\x01\x2a", false)?
+    assert !c.is_closed()
+    let r = try c.receive(0, b"\x00\x06\x99\x0b\x4d\x3f\x01\x29", false)
+    assert r is .Err(.FlowControl)
+    assert c.is_closed()
+    let signals = c.take_output()
+    assert signals.len() == 2 && signals[0].kind == .ResetAt && signals[1].kind == .Stop
+    for w in signals { assert w.id == 0 && w.code == 0x045d4487 }
+}
+
+// session_test.go, TestForbiddenStreamDataFlowControlCapsulesCloseSession.
+// Check draft 17's session-error requirement. Go's internal error enum is
+// implementation-specific and is deliberately outside this assertion.
+test "webtransport-go H3 rejects both H2 stream data credit capsules" {
+    for tag in [0x3eu8, 0x42u8] {
+        let c = Session.new(config_for(true, false))?
+        let s = Session.new(config_for(true, true))?
+        establish(mut c, mut s, false)?
+        let frame: Vec<u8> = [0, 5, 0x99, 0x0b, 0x4d, tag, 0]
+        assert (try c.receive(0, frame.view_of(), false)).is_err()
+        assert c.is_closed() && !c.is_connected()
+    }
+}
+
+// capsule_test.go, TestParse{MaxStreams,StreamsBlocked}CapsuleTooLarge.
+// Include both stream directions and the exact inclusive upper bound.
+test "webtransport-go stream limits admit 2^60 and reject 2^60 plus one" {
+    for tag in [0x3fu8, 0x40u8, 0x43u8, 0x44u8] {
+        let c = Session.new(config_for(true, false))?
+        let s = Session.new(config_for(true, true))?
+        establish(mut c, mut s, false)?
+        let frame: Vec<u8> = [0, 13, 0x99, 0x0b, 0x4d, tag, 8]
+        frame.push_u64_be(0xd000_0000_0000_0000)
+        c.receive(0, frame.view_of(), false)?
+        let .Some(limits) = c.negotiated() else { fail Error.Protocol }
+        assert limits.peer_bidi == (if tag == 0x3f { 0x1000_0000_0000_0000 } else { 16 })
+        assert limits.peer_uni == (if tag == 0x40 { 0x1000_0000_0000_0000 } else { 16 })
+        frame[14] = 1
+        assert (try c.receive(0, frame.view_of(), false)) is .Err(.FlowControl)
+        assert c.is_closed()
+    }
+}
+
+// capsule_test.go, TestParse*CapsuleTrailingData. Verify the session closes
+// on a second byte after the complete single-varint body of each capsule.
+test "webtransport-go flow control capsules contain exactly one limit" {
+    for tag in [0x3du8, 0x3fu8, 0x40u8, 0x41u8, 0x43u8, 0x44u8] {
+        let c = Session.new(config_for(true, false))?
+        let s = Session.new(config_for(true, true))?
+        establish(mut c, mut s, false)?
+        let wire: Vec<u8> = [0, 7, 0x99, 0x0b, 0x4d, tag, 2, 42, 0]
+        assert (try c.receive(0, wire.view_of(), false)) is .Err(.Frame)
+        assert c.is_closed() && c.take_events().is_empty()
+    }
+}
+
+// capsule_test.go, TestCloseSessionCapsuleRoundTrip. Check literal framing
+// and the partially delivered receiver. WT_CLOSE_SESSION carries a u32.
+test "webtransport-go close reason and code 42 match the HTTP3 capsule bytes" {
+    let c = Session.new(config_for(true, false))?
+    let s = Session.new(config_for(true, true))?
+    establish(mut c, mut s, false)?
+    c.close(42, "all good")?
+    let frames = c.take_output()
+    assert frames.len() == 1 && frames[0].id == 0 && frames[0].fin
+    let expected: Vec<u8> = [0, 15, 0x68, 0x43, 12, 0, 0, 0, 42]
+    expected.push_str("all good")
+    assert frames[0].data == expected
+    s.receive(0, expected.view_range(0, 16), false)?
+    assert !s.is_closed() && s.take_events().is_empty()
+    s.receive(0, expected.view_range(16, 17), true)?
+    let events = s.take_events()
+    assert events.len() == 1 && events[0].kind == .Closed
+    assert events[0].has_code && events[0].code == 42 && events[0].data.to_str()? == "all good"
+    assert s.peer_closed() && s.peer_fin()
+}
+
+// TestCloseWithErrorTruncatesSendMessage and TestTruncateUTF8. The Blood
+// write API reports Argument for excess bytes and lets callers retry.
+test "webtransport-go close reason byte boundary preserves multibyte text" {
+    let reason = ""
+    for _ in 0..256 { reason.push("🌍") }
+    assert reason.len() == 1024
+    let c = Session.new(config_for(true, false))?
+    let s = Session.new(config_for(true, true))?
+    establish(mut c, mut s, false)?
+    assert (try s.close(42, "X$reason")) is .Err(.Argument)
+    assert s.is_connected() && s.take_output().is_empty()
+    s.close(42, reason)?
+    transfer(mut s, mut c, true)?
+    let events = c.take_events()
+    assert events.len() == 1 && events[0].kind == .Closed
+    assert events[0].code == 42 && events[0].data.to_str()? == reason
+}
+
+// transport_test.go, TestClientInvalidResponseHandling. An HTTP/3 DATA frame
+// cannot take the place of response HEADERS on the CONNECT stream.
+test "webtransport-go client rejects a DATA response before CONNECT headers" {
+    let c = Session.new(config_for(true, false))?
+    let s = Session.new(config_for(true, true))?
+    transfer(mut s, mut c, false)?
+    assert (try c.receive(0, b"\x00\x01x", false)) is .Err(.Frame)
+    assert !c.is_connected() && c.is_closed() && c.take_events().is_empty()
+}
+
+// server_test.go, TestServerReorderedUpgradeRequest. A stream on id 0
+// refers to a request that will be sent on id 4. Both pre- and post-CONNECT
+// streams must be delivered to the selected session. Datagram IDs are quartered.
+test "webtransport-go an early bidi stream names a later nonzero CONNECT stream" {
+    let c = Session.new(config_for(true, false))?
+    let s = Session.new(config_for(true, true))?
+    s.receive(0, b"@A\x04foobar", true)?
+    s.receive_datagram(b"\x01early")?
+    s.receive_datagram(b"\x00wrong")?
+    assert s.take_events().is_empty()
+    transfer(mut c, mut s, false)?
+    transfer(mut s, mut c, false)?
+    let request = c.take_output()
+    assert request.len() == 1 && request[0].id == 0
+    s.receive(4, request[0].data.view_of(), false)?
+    let accepted = s.take_events()
+    assert accepted.len() == 3 && accepted[0].kind == .Connected && accepted[0].id == 4
+    assert accepted[1].id == 0 && accepted[1].fin && accepted[1].data.to_str()? == "foobar"
+    assert accepted[2].kind == .Datagram && accepted[2].data.to_str()? == "early"
+    s.receive(8, b"@A\x04raboof", true)?
+    let later = s.take_events()
+    assert later.len() == 1 && later[0].id == 8 && later[0].data.to_str()? == "raboof"
+    s.datagram(b"ok")?
+    let output = s.take_output()
+    assert output.len() == 2 && output[0].id == 4
+    let expected: Vec<u8> = [1, 111, 107]
+    assert output[1].kind == .Datagram && output[1].data == expected
+}
+
+// server_test.go, TestServerClosesConnectionForInvalidSessionID and
+// transport_test.go, TestClientClosesConnectionForInvalidSessionID.
+test "webtransport-go a session must name a client initiated bidirectional stream" {
+    for server in [false, true] {
+        for uni in [false, true] {
+            let c = Session.new(config_for(true, false))?
+            let s = Session.new(config_for(true, true))?
+            establish(mut c, mut s, false)?
+            let frame: Vec<u8> = [0x40, if uni { 0x54 } else { 0x41 }, 3]
+            if server {
+                assert (try s.receive(if uni { 6 } else { 4 }, frame.view_of(), true)) is .Err(.Id)
+                assert s.is_closed()
+            } else {
+                assert (try c.receive(if uni { 7 } else { 1 }, frame.view_of(), true)) is .Err(.Id)
+                assert c.is_closed()
+            }
+        }
+    }
+}
+
+// TestClientInvalidSettingsHandling with the literal v0.14.0 SETTINGS id.
+// QPACK zero references followed by a static status 200.
+test "webtransport-go exact v0.14 settings select draft 16 without a second connection" {
+    for disabled in 0..4 {
+        let c = Session.new(config_for(true, false))?
+        let _ = c.take_output()
+        let frame: Vec<u8> = [0, 4, 9, 8, 1, 0x33, 1, 0xac, 0x7c, 0xf0, 0x00, 1]
+        if disabled == 1 { frame[4] = 0 }
+        if disabled == 2 { frame[6] = 0 }
+        if disabled == 3 { frame[11] = 0 }
+        let response = try c.receive(3, frame.view_of(), false)
+        let output = c.take_output()
+        if disabled == 0 {
+            assert response.is_ok() && output.len() == 1 && output[0].id == 0
+            c.receive(0, b"\x01\x03\x00\x00\xd9", false)?
+            let .Some(n) = c.negotiated() else { fail Error.Protocol }
+            assert n.profile == .Previous && n.draft == 16 && n.unreliable
+            assert !n.flow_control
+        } else {
+            assert response is .Err(.Requirements)
+            assert c.is_closed() && output.is_empty()
+        }
+    }
+}

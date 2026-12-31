@@ -1,0 +1,281 @@
+/// HPACK has its RFC 7541 default 4096-byte decoder table. QPACK advertises zero
+/// capacity and zero blocked streams, so no field section depends on another stream.
+/// Neither encoder inserts fields in a dynamic table, including authorization fields.
+namespace webtransport
+
+priv fn field_size(f: Field) -> u64 { 32 + f.name.len() + f.value.len() }
+
+priv fn evict(mut table: Dynamic, need: u64) {
+    while table.fields.len() > 0 && table.size + need > table.capacity {
+        let discarded = table.fields.pop() catch { NotFound => return }
+        table.size -= field_size(discarded)
+    }
+}
+
+priv fn hp_lookup(table: Dynamic, index: u64) -> Field fails { Error } {
+    if index == 0 { fail .Compression }
+    let n = index - 1
+    if n < HPACK_STATIC_LEN {
+        return Field { name: hpack_static_name(n), value: hpack_static_value(n) }
+    }
+    let i = n - HPACK_STATIC_LEN
+    if i >= table.fields.len() { fail .Compression }
+    table.fields[i].clone()
+}
+
+priv fn qp_lookup(index: u64) -> Field fails { Error } {
+    let .Some((name, value)) = qpack_static_entry(index) else { fail .Compression }
+    Field { name, value }
+}
+
+priv fn value_string(bytes: [u8], mut at: u64) -> str fails { Error } {
+    let chars = hpack_string(bytes, mut at)?
+    chars.into_str() catch { _ => fail .Compression }
+}
+
+priv fn qp_field(bytes: [u8], mut at: u64) -> Field fails { Error } {
+    let tag = bytes[at]
+    if tag >= 192 {
+        return qp_lookup(hpack_int(bytes, mut at, 63)?)?
+    }
+    let name = if (tag & 0xd0) == 0x50 {
+        qp_lookup(hpack_int(bytes, mut at, 15)?)?.name
+    } else if (tag & 0xe0) == 0x20 {
+        let n = hpack_int(bytes, mut at, 7)?
+        if n > bytes.len() - at { fail .Compression }
+        let start = at
+        at += n
+        let raw = bytes[start..at]
+        let chars = if (tag & 8) != 0 { hpack_huffman(raw)? } else { raw.to_vec() }
+        chars.into_str() catch { _ => fail .Compression }
+    } else {
+        // Includes every dynamic/post-base reference.
+        fail .Compression
+    }
+    Field { name, value: value_string(bytes, mut at)? }
+}
+
+priv fn hp_field(bytes: [u8], mut at: u64, mut table: Dynamic) -> Field fails { Error } {
+    let tag = bytes[at]
+    if tag >= 128 { return hp_lookup(table, hpack_int(bytes, mut at, 127)?)? }
+    let insert = tag >= 64
+    let n = hpack_int(bytes, mut at, if insert { 63 } else { 15 })?
+    let name = if n == 0 { value_string(bytes, mut at)? } else { hp_lookup(table, n)?.name }
+    let field = Field { name, value: value_string(bytes, mut at)? }
+    if insert {
+        let need = field_size(field)
+        evict(mut table, need)
+        if need <= table.capacity {
+            table.fields.insert(0, field.clone()) catch { _ => fail .Compression }
+            table.size += need
+        }
+    }
+    field
+}
+
+priv fn unpack(h3: bool, bytes: [u8], mut table: Dynamic) -> Vec<Field> fails { Error } {
+    if bytes.len() > MAX_HEADERS { fail .ResourceLimit }
+    let fields: Vec<Field> = []
+    let at: u64 = 0
+    let size: u64 = 0
+    let updates: u64 = 0
+    if h3 {
+        // Required Insert Count and Delta Base. RFC 9204 §4.5.1 allows a
+        // non-negative Base even when there are no dynamic references.
+        if hpack_int(bytes, mut at, 255)? != 0 { fail .Compression }
+        if at >= bytes.len() || bytes[at] >= 128 { fail .Compression }
+        let _ = hpack_int(bytes, mut at, 127)?
+    }
+    while at < bytes.len() {
+        if !h3 && (bytes[at] & 0xe0) == 0x20 {
+            if fields.len() > 0 || updates >= 2 { fail .Compression }
+            let capacity = hpack_int(bytes, mut at, 31)?
+            if capacity > 4096 || (updates == 1 && capacity < table.capacity) { fail .Compression }
+            table.capacity = capacity
+            evict(mut table, 0)
+            updates += 1
+            continue
+        }
+        let field = if h3 { qp_field(bytes, mut at)? } else { hp_field(bytes, mut at, mut table)? }
+        size += field_size(field)
+        if size > MAX_HEADERS || fields.len() >= 64 { fail .ResourceLimit }
+        fields.push(move field)
+    }
+    fields
+}
+
+priv fn pack_field(h3: bool, mut out: std.bytes.Bytes, name: str, value: str) {
+    if h3 {
+        encode_static_line(name, value, false, true, mut out)
+        return
+    }
+    // Stateless HPACK encoder. Literal fields are never indexed.
+    let index: u64 = 0
+    for i in 0..HPACK_STATIC_LEN {
+        if hpack_static_name(i) == name {
+            if index == 0 { index = i + 1 }
+            if hpack_static_value(i) == value {
+                encode_prefix_int(i + 1, 7, 128, mut out)
+                return
+            }
+        }
+    }
+    encode_prefix_int(index, 4, 16, mut out)
+    if index == 0 { encode_qpack_string(name, 7, 0, true, mut out) }
+    encode_qpack_string(value, 7, 0, true, mut out)
+}
+
+priv fn transport_token(h3: bool) -> str {
+    if h3 { "webtransport-h3" } else { "webtransport" }
+}
+
+priv fn pack(config: Config, status: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let h3 = config.h3
+    if h3 { out.push_u16_be(0) }
+    if config.server {
+        pack_field(h3, mut out, ":status", "$status")
+        if status == 200 && !config.protocol.is_empty() {
+            pack_field(h3, mut out, "wt-protocol", "\"${config.protocol}\"")
+        }
+    } else {
+        pack_field(h3, mut out, ":method", "CONNECT")
+        pack_field(h3, mut out, ":scheme", "https")
+        pack_field(h3, mut out, ":authority", config.authority)
+        pack_field(h3, mut out, ":path", config.path)
+        pack_field(h3, mut out, ":protocol", transport_token(h3))
+        if !config.origin.is_empty() { pack_field(h3, mut out, "origin", config.origin) }
+        if !config.protocol.is_empty() {
+            pack_field(h3, mut out, "wt-available-protocols", "\"${config.protocol}\"")
+        }
+    }
+    out.into_vec()
+}
+
+priv fn token_char(b: u8) -> bool {
+    if std.text.is_ascii_alnum(b) { return true }
+    match b {
+        33 | 35 | 36 | 37 | 38 | 39 | 42 | 43 | 45 | 46 | 94 | 95 | 96 | 124 | 126 => true,
+        _ => false,
+    }
+}
+
+priv fn visible(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) < 33 || s.byte(i) > 126 { return false }
+    }
+    true
+}
+
+priv fn check_target(c: Config) fails { Error } {
+    if c.authority.len() == 0 || c.authority.len() > 512 || c.path.len() > 4096 ||
+        c.origin.len() > 1024 || c.protocol.len() > 255 || !c.path.starts_with("/") ||
+        c.path.contains("#") || c.authority.contains("@") || c.authority.contains("/") ||
+        c.authority.contains("?") || c.authority.contains("#") ||
+        !visible(c.authority) || !visible(c.path) || !visible(c.origin) ||
+        !visible(c.protocol) || c.protocol.contains("\"") || c.protocol.contains("\\") ||
+        (c.require_origin && c.origin.is_empty()) {
+        fail .Argument
+    }
+}
+
+priv fn check_fields(fields: Vec<Field>, request: bool) fails { Error } {
+    let ordinary = false
+    for i in 0..fields.len() {
+        let f = fields[i]
+        if f.name.is_empty() { fail .Headers }
+        let pseudo = f.name.starts_with(":")
+        if pseudo {
+            if ordinary { fail .Headers }
+            if request {
+                match f.name {
+                    ":method" | ":scheme" | ":authority" | ":path" | ":protocol" => {},
+                    _ => fail .Headers,
+                }
+            } else if f.name != ":status" { fail .Headers }
+        } else {
+            ordinary = true
+        }
+        for j in 0..f.name.len() {
+            let b = f.name.byte(j)
+            if pseudo && j == 0 { continue }
+            if !token_char(b) || std.text.is_ascii_upper(b) { fail .Headers }
+        }
+        for j in 0..f.value.len() {
+            let b = f.value.byte(j)
+            if b == 127 || (b < 32 && b != 9) { fail .Headers }
+            if (j == 0 || j + 1 == f.value.len()) && (b == 32 || b == 9) { fail .Headers }
+        }
+        match f.name {
+            "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => fail .Headers,
+            "te" if !request || f.value != "trailers" => fail .Headers,
+            _ => {},
+        }
+        if pseudo || f.name == "origin" || f.name == "wt-protocol" || f.name == "host" {
+            for j in 0..i {
+                if fields[j].name == f.name { fail .Headers }
+            }
+        }
+    }
+}
+
+priv fn field_value(fields: Vec<Field>, name: str) -> str {
+    for field in fields {
+        if field.name == name { return field.value.clone() }
+    }
+    ""
+}
+
+/// Validate an extended CONNECT against the configured endpoint. Every Origin field
+/// is checked, including an explicitly empty one. Login still requires game auth.
+priv fn validate_request(c: Config, fields: Vec<Field>, mut peer: Limits) -> u64 {
+    if (try check_fields(fields, true)).is_err() { return 400 }
+    let token = field_value(fields, ":protocol")
+    let accepted = if c.profile == .Proxygen { token == "webtransport" }
+        else { token == transport_token(c.h3) || (c.h3 && c.profile == .Previous && token == "webtransport") }
+    if field_value(fields, ":method") != "CONNECT" || !accepted ||
+        field_value(fields, ":scheme") != "https" ||
+        field_value(fields, ":path").is_empty() || field_value(fields, ":authority").is_empty() {
+        return 400
+    }
+    if field_value(fields, ":authority") != c.authority || field_value(fields, ":path") != c.path {
+        return 405
+    }
+    let origin = false
+    let offers = ""
+    for field in fields {
+        if field.name == "origin" {
+            if c.origin.is_empty() || field.value != c.origin { return 403 }
+            origin = true
+        } else if field.name == "host" && field.value != c.authority {
+            return 400
+        } else if field.name == "wt-available-protocols" {
+            if !offers.is_empty() { offers.push(", ") }
+            offers.push(field.value)
+        } else if field.name == "webtransport-init" && !c.h3 {
+            if (try init_limits(field.value, mut peer)).is_err() { return 400 }
+        }
+    }
+    if c.require_origin && !origin { return 403 }
+    if !c.protocol.is_empty() && !offered(offers, c.protocol, false) { return 400 }
+    200
+}
+
+priv fn validate_response(c: Config, fields: Vec<Field>, mut peer: Limits) -> u64 fails { Error } {
+    check_fields(fields, false)?
+    let text = field_value(fields, ":status")
+    if text.len() != 3 { fail .Headers }
+    for i in 0..3 { if !std.text.is_ascii_digit(text.byte(i)) { fail .Headers } }
+    let status = std.num.parse_u64(text) catch { _ => fail .Headers }
+    if status < 100 || status > 599 || status == 101 { fail .Headers }
+    if status >= 200 && status < 300 {
+        let protocol = field_value(fields, "wt-protocol")
+        if (!c.protocol.is_empty() || !protocol.is_empty()) && !offered(protocol, c.protocol, true) {
+            fail .ApplicationProtocol
+        }
+        for field in fields {
+            if field.name == "webtransport-init" && !c.h3 { init_limits(field.value, mut peer)? }
+        }
+    }
+    status
+}

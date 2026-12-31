@@ -1,0 +1,170 @@
+/// Capsule Protocol on the extended CONNECT stream. H3 datagrams and data
+/// streams use QUIC directly. H2 uses WT_STREAM and DATAGRAM capsules.
+namespace webtransport
+
+priv const PADDING: u64 = 0x190b4d38
+priv const RESET: u64 = 0x190b4d39
+priv const STOP: u64 = 0x190b4d3a
+priv const STREAM_FIN: u64 = 0x190b4d3b
+priv const STREAM: u64 = 0x190b4d3c
+priv const MAX_DATA: u64 = 0x190b4d3d
+priv const MAX_STREAM_DATA: u64 = 0x190b4d3e
+priv const MAX_BIDI: u64 = 0x190b4d3f
+priv const MAX_UNI: u64 = 0x190b4d40
+priv const DATA_BLOCKED: u64 = 0x190b4d41
+priv const STREAM_DATA_BLOCKED: u64 = 0x190b4d42
+priv const BIDI_BLOCKED: u64 = 0x190b4d43
+priv const UNI_BLOCKED: u64 = 0x190b4d44
+priv const CLOSE: u64 = 0x2843
+priv const DRAIN: u64 = 0x78ae
+
+// Proxygen v2026.12.28.00 uses the opposite meaning for the same
+// two tags. Resolve this once at CONNECT and retain it through FIN.
+priv fn stream_tag(s: Session, fin: bool) -> u64 {
+    if fin != (s.config.profile == .Previous) { STREAM_FIN } else { STREAM }
+}
+
+@derive(Copy)
+priv struct Envelope { tag: u64, start: u64, end: u64 }
+
+priv fn read_int(bytes: [u8], mut i: u64) -> u64 fails { Error } {
+    let v = decode_varint(bytes, i)?
+    i += v.len
+    v.value
+}
+
+priv fn only_int(bytes: [u8]) -> u64 fails { Error } {
+    let v = decode_varint(bytes, 0)?
+    if v.len != bytes.len() { fail .Frame }
+    v.value
+}
+
+priv fn envelope(tag: u64, bytes: [u8]) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 16)
+    let _ = encode_varint(tag, mut out)?
+    let _ = encode_varint(bytes.len(), mut out)?
+    out.push_bytes(bytes)
+    out.into_vec()
+}
+
+priv fn next_envelope(bytes: [u8], pos: u64) -> Option<Envelope> fails { Error } {
+    let i = pos
+    let tag = read_int(bytes, mut i) catch { Error.Truncated => return .None, e => fail e }
+    let n = read_int(bytes, mut i) catch { Error.Truncated => return .None, e => fail e }
+    if n > MAX_FRAME { fail .ResourceLimit }
+    if n > bytes.len() - i { return .None }
+    .Some(Envelope { tag, start: i, end: i + n })
+}
+
+priv fn send_capsule(mut s: Session, tag: u64, payload: [u8], fin: bool) fails { Error } {
+    let bytes = envelope(tag, payload)?
+    if s.config.h3 {
+        let frame = envelope(0, bytes.view_of())?
+        queue(mut s, Wire { id: s.sid, data: move frame, fin })?
+    } else {
+        h2_write(mut s, bytes.view_of(), fin)?
+    }
+}
+
+priv fn credit(mut s: Session, tag: u64, id: u64, limit: u64) fails { Error } {
+    if s.three.connect_stopped { return }
+    let bytes = std.bytes.Bytes.new()
+    if tag == MAX_STREAM_DATA || tag == STREAM_DATA_BLOCKED {
+        let _ = encode_varint(id, mut bytes)?
+    }
+    let _ = encode_varint(limit, mut bytes)?
+    send_capsule(mut s, tag, bytes.view_of(), false)?
+}
+
+priv fn limit_capsule(mut s: Session, tag: u64, bytes: [u8]) fails { Error } {
+    if tag == MAX_STREAM_DATA || tag == STREAM_DATA_BLOCKED {
+        if s.config.h3 { fail .Protocol }
+        let at: u64 = 0
+        let id = read_int(bytes, mut at)?
+        let limit = only_int(bytes[at..bytes.len()])?
+        let i = known_stream(s, id)?
+        if tag == MAX_STREAM_DATA {
+            if s.streams[i].tx_stop || ((id & 2) != 0 && !initiated_here(s, id)) { fail .StreamState }
+            if limit <= s.streams[i].tx_limit { fail .FlowControl }
+            s.streams[i].tx_limit = limit
+        } else if s.streams[i].rx_done { fail .StreamState }
+        return
+    }
+    if !s.flow { return }
+    let n = only_int(bytes)?
+    if tag == MAX_DATA {
+        if n <= s.peer.data { fail .FlowControl }
+        s.peer.data = n
+        s.data_blocked = false
+    } else if tag != DATA_BLOCKED {
+        if n > MAX_STREAM_COUNT { fail .FlowControl }
+        if tag == MAX_UNI {
+            if n <= s.peer.uni { fail .FlowControl }
+            s.peer.uni = n
+            s.uni_blocked = false
+        } else if tag == MAX_BIDI {
+            if n <= s.peer.bidi { fail .FlowControl }
+            s.peer.bidi = n
+            s.bidi_blocked = false
+        }
+    }
+}
+
+priv fn capsule(mut s: Session, tag: u64, payload: [u8]) fails { Error } {
+    if s.remote_close { fail .Frame }
+    if tag == CLOSE {
+        if payload.len() < 4 || payload.len() > 1028 { fail .Frame }
+        let reason = payload[4..payload.len()]
+        std.bytes.validate_utf8(reason) catch { _ => fail .Frame }
+        remote_finish(mut s, std.bytes.load_u32_be(payload, 0).to_u64(), reason)?
+    } else if tag == DRAIN {
+        if !payload.is_empty() { fail .Frame }
+        remote_drain(mut s)?
+    } else if tag >= MAX_DATA && tag <= UNI_BLOCKED {
+        limit_capsule(mut s, tag, payload)?
+    } else if tag == 0 {
+        if s.config.h3 { fail .Protocol }
+        if payload.len() <= s.config.max_datagram {
+            emit(mut s, Event { kind: .Datagram, data: payload.to_vec() })?
+        }
+    } else if tag == STREAM || tag == STREAM_FIN {
+        if s.config.h3 { fail .Protocol }
+        let at: u64 = 0
+        let id = read_int(payload, mut at)?
+        let fin = tag == stream_tag(s, true)
+        if !fin && at == payload.len() && stream_index(s, id).is_some() { fail .StreamState }
+        let index = incoming(mut s, id, 0)?
+        receive_stream(mut s, index, payload[at..payload.len()], fin)?
+    } else if tag == RESET || tag == STOP {
+        if s.config.h3 { fail .Protocol }
+        let at: u64 = 0
+        let id = read_int(payload, mut at)?
+        let code = read_int(payload, mut at)?
+        if code > 0xffff_ffff { fail .Frame }
+        let index = known_stream(s, id)?
+        if tag == RESET {
+            let reliable = only_int(payload[at..payload.len()])?
+            peer_reset(mut s, index, code, true, reliable)?
+        } else {
+            if at != payload.len() { fail .Frame }
+            peer_stop(mut s, index, code, true)?
+        }
+    } else if tag == PADDING && !s.config.h3 {
+        for b in payload { if b != 0 { fail .Frame } }
+    }
+    // Unknown capsules are skipped by length (RFC 9297 §3.3).
+}
+
+priv fn receive_capsules(mut s: Session, bytes: [u8]) fails { Error } {
+    let input = std.mem.take(mut s.capsules)
+    input.push_bytes(bytes)
+    let pos: u64 = 0
+    while pos < input.len() {
+        if s.remote_close { fail .Frame }
+        let .Some(head) = next_envelope(input.view_of(), pos)? else { break }
+        capsule(mut s, head.tag, input.view_range(head.start, head.end))?
+        pos = head.end
+    }
+    input.consume(pos)
+    s.capsules = move input
+}

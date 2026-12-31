@@ -1,0 +1,63 @@
+namespace webtransport
+
+test "CONNECT request and reply keep endpoint and version" {
+    for h3 in [false, true] {
+        let request = Config { h3, authority: "localhost:5111", path: "/login", origin: "https://localhost", protocol: "echo.v1" }
+        let server = request.clone()
+        server.server = true
+        let dynamic = Dynamic {}
+        let limits = Limits {}
+        let bytes = pack(request, 0)
+        let fields = unpack(h3, bytes.view_of(), mut dynamic)?
+        assert validate_request(server, fields, mut limits) == 200
+        server.path = "/other"
+        assert validate_request(server, fields, mut limits) == 405
+        server.path = "/login"
+        server.origin = ""
+        assert validate_request(server, fields, mut limits) == 403
+        let reply = pack(server, 200)
+        let response = unpack(h3, reply.view_of(), mut dynamic)?
+        assert validate_response(request, response, mut limits)? == 200
+        server.protocol = "other"
+        let wrong = pack(server, 200)
+        let incompatible = unpack(h3, wrong.view_of(), mut dynamic)?
+        assert (try validate_response(request, incompatible, mut limits)).is_err()
+    }
+}
+
+test "RFC 7541 Appendix C.4 dynamic references and Huffman" {
+    let dynamic = Dynamic {}
+    let first: Vec<u8> = []
+    let _ = first.push_hex_decoded("828684418cf1e3c2e5f23a6ba0ab90f4ff")?
+    let fields = unpack(false, first.view_of(), mut dynamic)?
+    assert field_value(fields, ":authority") == "www.example.com"
+    let second: Vec<u8> = []
+    let _ = second.push_hex_decoded("828684be5886a8eb10649cbf")?
+    let next = unpack(false, second.view_of(), mut dynamic)?
+    assert field_value(next, ":authority") == "www.example.com"
+    assert field_value(next, "cache-control") == "no-cache"
+    let third: Vec<u8> = []
+    let _ = third.push_hex_decoded("828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf")?
+    let final_fields = unpack(false, third.view_of(), mut dynamic)?
+    assert field_value(final_fields, "custom-key") == "custom-value"
+}
+
+test "zero-capacity QPACK, bounded HPACK, invalid compressed fields" {
+    let table = Dynamic {}
+    let bad: Vec<Vec<u8>> = [[0], [1, 0], [0, 128], [0, 0, 128], [0, 0, 0], [0, 0, 0xff, 36], [0, 0, 0x50, 0x81, 0]]
+    for src in bad { assert (try unpack(true, src.view_of(), mut table)).is_err() }
+    let hp: Vec<Vec<u8>> = [[128], [190], [0x3f, 0xe2, 0x1f], [0x82, 0x20], [0, 1, 97, 10]]
+    for src in hp { assert (try unpack(false, src.view_of(), mut table)).is_err() }
+}
+
+test "HTTP structured field protocol list and HTTP/2 stream initial limits" {
+    assert offered("\"first\";x=\"a,b\", \"echo.v1\"", "echo.v1", false)
+    assert !offered("\"first\", \"echo.v1\"", "echo.v1", true)
+    assert !offered("\"echo.v1\", ?1", "echo.v1", false)
+    let limits = Limits { stream_local: 999 }
+    init_limits("u=12;key, bl=15, x=(1 \"a,b\"), br=40", mut limits)?
+    assert limits.stream_uni == 12 && limits.stream_local == 999 && limits.stream_remote == 40
+    for invalid in ["u=-1", "bl", "u=?1", "br=3.14", "u=5,", "br=1000000000000000"] {
+        assert (try init_limits(invalid, mut limits)).is_err()
+    }
+}

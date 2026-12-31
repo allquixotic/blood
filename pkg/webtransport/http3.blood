@@ -1,0 +1,299 @@
+/// HTTP/3 sans I/O. Exactly one CONNECT owns a connection, so application streams
+/// do not compete with unrelated requests. The peer may choose any valid CONNECT ID.
+namespace webtransport
+
+priv fn h3_setting(mut b: std.bytes.Bytes, key: u64, n: u64) fails { Error } {
+    let _ = encode_varint(key, mut b)?
+    let _ = encode_varint(n, mut b)?
+}
+
+priv fn start_h3(mut s: Session) fails { Error } {
+    let settings = std.bytes.Bytes.new()
+    h3_setting(mut settings, 6, MAX_HEADERS)?
+    if s.config.server { h3_setting(mut settings, 8, 1)? }
+    h3_setting(mut settings, 0x33, 1)?
+    if s.config.profile == .Auto || s.config.profile == .Current { h3_setting(mut settings, WT_ENABLED_H3, 1)? }
+    if s.config.profile != .Current { h3_setting(mut settings, WT_ENABLED_H3_16, 1)? }
+    h3_setting(mut settings, 0x2b61, s.local.data)?
+    h3_setting(mut settings, 0x2b64, s.local.uni)?
+    h3_setting(mut settings, 0x2b65, s.local.bidi)?
+    let body = envelope(4, settings.view_of())?
+    let frame: Vec<u8> = [0]
+    frame.push_bytes(body.view_of())
+    let id: u64 = if s.config.server { 3 } else { 2 }
+    queue(mut s, Wire { id, data: move frame })?
+}
+
+priv fn h3_settings(mut s: Session, body: [u8]) fails { Error } {
+    if s.settings { fail .Settings }
+    let pos: u64 = 0
+    let seen: Vec<u64> = []
+    let datagrams = false
+    let current = false
+    let previous = false
+    let extended = false
+    while pos < body.len() {
+        let key = read_int(body, mut pos)?
+        let n = read_int(body, mut pos)?
+        if is_reserved_h2_setting(key) || seen.contains(key) || seen.len() >= 96 { fail .Settings }
+        seen.push(key)
+        if key == WT_ENABLED_H3 || key == WT_ENABLED_H3_16 || key == 8 || key == 0x33 {
+            if n > 1 { fail .Settings }
+            if key == 8 { extended = n == 1 }
+            else if key == 0x33 { datagrams = n == 1 }
+            else if key == WT_ENABLED_H3 { current = n == 1 }
+            else { previous = n == 1 }
+        } else if key == 0x2b61 { s.peer.data = n }
+        else if key == 0x2b64 { s.peer.uni = n }
+        else if key == 0x2b65 { s.peer.bidi = n }
+    }
+    if !datagrams || (!s.config.server && !extended) { fail .Requirements }
+    // Draft 17 section 7.1 selects the highest mutual codepoint. Do not
+    // depend on SETTINGS order or infer support from the CONNECT token.
+    if current && (s.config.profile == .Auto || s.config.profile == .Current) {
+        s.config.profile = .Current
+    } else if previous && s.config.profile != .Current {
+        s.config.profile = .Previous
+    } else if s.config.profile != .Proxygen || seen.contains(WT_ENABLED_H3) ||
+        seen.contains(WT_ENABLED_H3_16) || !seen.contains(0x2b61) ||
+        !seen.contains(0x2b64) || !seen.contains(0x2b65) ||
+        (s.peer.data == 0 && s.peer.uni == 0 && s.peer.bidi == 0) {
+        fail .Requirements
+    }
+    if s.peer.bidi > MAX_STREAM_COUNT || s.peer.uni > MAX_STREAM_COUNT { fail .Settings }
+    s.settings = true
+    s.flow = (s.peer.data != 0 || s.peer.uni != 0 || s.peer.bidi != 0) &&
+        (s.local.data != 0 || s.local.uni != 0 || s.local.bidi != 0)
+    connect(mut s)?
+}
+
+priv fn reject_h3(mut s: Session, id: u64, code: u64) fails { Error } {
+    if (id & 2) == 0 { queue(mut s, Wire { kind: .ResetAt, id, code })? }
+    queue(mut s, Wire { kind: .Stop, id, code })?
+}
+
+priv fn h3_prefix(mut s: Session, mut input: Input) fails { Error } {
+    let id = input.id
+    if !s.config.server && id == s.sid && s.requested {
+        input.kind = .Connect
+        return
+    }
+    if initiated_here(s, id) { fail .Id }
+    let tag = decode_varint(input.data.view_of(), 0) catch { Error.Truncated => return, e => fail e }
+    let uni = (id & 2) != 0
+    if (uni && tag.value == 0x54) || (!uni && tag.value == 0x41) {
+        let session = decode_varint(input.data.view_of(), tag.len) catch { Error.Truncated => return, e => fail e }
+        if session.value % 4 != 0 { fail .Id }
+        input.sid = session.value
+        input.header = tag.len + session.len
+        input.data.consume(input.header)
+        input.kind = .Data
+        return
+    }
+    if !uni {
+        if !s.config.server || tag.value != 1 { fail .Frame }
+        if s.three.connect {
+            reject_h3(mut s, id, 0x10b)?
+            input.kind = .Ignore
+            return
+        }
+        s.sid = id
+        s.three.connect = true
+        input.kind = .Connect
+        return
+    }
+    input.data.consume(tag.len)
+    match tag.value {
+        0 => {
+            if s.three.control { fail .CriticalStream }
+            s.three.control = true
+            input.kind = .Control
+        }
+        1 => fail .Id,
+        2 => {
+            if s.three.encoder { fail .CriticalStream }
+            s.three.encoder = true
+            input.kind = .Encoder
+        }
+        3 => {
+            if s.three.decoder { fail .CriticalStream }
+            s.three.decoder = true
+            input.kind = .Decoder
+        }
+        _ => input.kind = .Ignore,
+    }
+}
+
+priv fn h3_control(mut s: Session, t: u64, body: [u8]) fails { Error } {
+    if !s.settings && t != 4 { fail .Settings }
+    match t {
+        4 => h3_settings(mut s, body)?,
+        7 => {
+            let last = only_int(body)?
+            if !s.config.server && last % 4 != 0 { fail .Id }
+            if !s.config.server && last <= s.sid {
+                finish(mut s, 0x10b, b"", false)?
+            } else { remote_drain(mut s)? }
+        }
+        0 | 1 | 5 | 0x41 => fail .Frame,
+        3 => fail .Id,
+        13 => {
+            if !s.config.server { fail .Frame }
+            let _ = only_int(body)?
+        }
+        _ => {},
+    }
+}
+
+priv fn h3_connect(mut s: Session, t: u64, body: [u8], fin: bool) fails { Error } {
+    if s.remote_close { fail .Frame }
+    if s.closed { return }
+    match t {
+        1 => headers(mut s, body, fin)?,
+        0 => {
+            if !s.connected { fail .Frame }
+            receive_capsules(mut s, body)?
+        }
+        3 | 4 | 5 | 7 | 13 | 0x41 => fail .Frame,
+        _ => {},
+    }
+}
+
+priv fn h3_frames(mut s: Session, mut input: Input) fails { Error } {
+    if input.kind == .Connect && !s.settings {
+        if input.data.len() > MAX_HEADERS + MAX_FRAME { fail .ResourceLimit }
+        return
+    }
+    if input.kind == .Control && input.fin { fail .CriticalStream }
+    let pos: u64 = 0
+    while pos < input.data.len() {
+        let .Some(head) = next_envelope(input.data.view_of(), pos)? else { break }
+        if is_reserved_h2_frame(head.tag) { fail .Frame }
+        let body = input.data.view_range(head.start, head.end)
+        if input.kind == .Control { h3_control(mut s, head.tag, body)? }
+        else { h3_connect(mut s, head.tag, body, input.fin && head.end == input.data.len())? }
+        pos = head.end
+    }
+    input.data.consume(pos)
+    if input.fin {
+        if !input.data.is_empty() || !s.capsules.is_empty() { fail .Truncated }
+        if !s.connected && !s.closed { fail .Headers }
+        s.remote_fin = true
+        remote_finish(mut s, 0, b"")?
+    }
+}
+
+/// Treat encoder and decoder streams as critical even with QPACK capacity zero.
+/// A zero capacity update is valid, as is a decoder stream cancellation.
+priv fn qpack_stream(mut input: Input) fails { Error } {
+    if input.fin { fail .CriticalStream }
+    let i: u64 = 0
+    while i < input.data.len() {
+        let tag = input.data[i]
+        if input.kind == .Encoder {
+            if tag != 0x20 { fail .Compression }
+            i += 1
+        } else {
+            if (tag & 0xc0) != 0x40 { fail .Compression }
+            let start = i
+            let _ = hpack_int(input.data.view_of(), mut i, 63) catch {
+                _ => {
+                    if input.data.len() - start >= 6 { fail .Compression }
+                    input.data.consume(start)
+                    return
+                }
+            }
+        }
+    }
+    input.data.clear()
+}
+
+priv fn h3_data(mut s: Session, input: Input) fails { Error } {
+    if s.closed || input.sid != s.sid {
+        reject_h3(mut s, input.id, if s.closed { WT_SESSION_GONE } else { WT_BUFFERED_STREAM_REJECTED })?
+        return
+    }
+    let index = incoming(mut s, input.id, input.header)?
+    receive_stream(mut s, index, input.data.view_of(), input.fin)?
+    if input.reset_code is .Some(code) {
+        h3_reset(mut s, input.id, code, input.final_size)?
+    }
+    if input.stop_code is .Some(code) { h3_stop(mut s, input.id, code)? }
+}
+
+/// Application bytes may arrive before CONNECT or its response. Buffer a bounded
+/// number and expose none of them until the request is accepted in both directions.
+priv fn replay_early(mut s: Session) fails { Error } {
+    let i: u64 = 0
+    while i < s.three.inputs.len() {
+        if s.three.inputs[i].kind == .Data {
+            let input = s.three.inputs.remove(i) catch { _ => fail .Protocol }
+            h3_data(mut s, input)?
+        } else { i += 1 }
+    }
+    let backlog = std.mem.take(mut s.three.early)
+    s.three.buffered = 0
+    for packet in backlog { s.receive_datagram(packet.data.view_of())? }
+}
+
+priv fn process_input(mut s: Session, mut input: Input) -> bool fails { Error } {
+    if input.kind == .Prefix { h3_prefix(mut s, mut input)? }
+    match input.kind {
+        .Prefix => {
+            if input.fin { fail .Truncated }
+        }
+        .Control | .Connect => h3_frames(mut s, mut input)?,
+        .Encoder | .Decoder => qpack_stream(mut input)?,
+        .Data => {
+            if s.connected || s.closed {
+                h3_data(mut s, input)?
+                return false
+            }
+            let n: u64 = 0
+            let bytes = input.data.len() + s.three.buffered
+            for pending in s.three.inputs {
+                if pending.kind == .Data {
+                    n += 1
+                    bytes += pending.data.len()
+                }
+            }
+            if n >= 32 || bytes > MAX_FRAME {
+                reject_h3(mut s, input.id, WT_BUFFERED_STREAM_REJECTED)?
+                input.kind = .Ignore
+                input.data.clear()
+            }
+        }
+        .Ignore => input.data.clear(),
+    }
+    !(input.kind == .Ignore && input.fin)
+}
+
+priv fn receive_h3(mut s: Session, id: u64, data: [u8], fin: bool) fails { Error } {
+    if stream_index(s, id) is .Some(index) {
+        if !s.closed { receive_stream(mut s, index, data, fin)? }
+        return
+    }
+    let input = Input { id }
+    let found = for i in 0..s.three.inputs.len() {
+        if s.three.inputs[i].id == id {
+            input = s.three.inputs.swap_remove(i) catch { _ => fail .Protocol }
+            break true
+        }
+    } else { false }
+    if input.fin || input.reset_code.is_some() { fail .StreamState }
+    if !found && s.three.inputs.len() >= 64 { fail .ResourceLimit }
+    input.fin = fin
+    input.data.push_bytes(data)
+    let had_settings = s.settings
+    if process_input(mut s, mut input)? { s.three.inputs.push(move input) }
+    if !had_settings && s.settings && s.config.server && s.three.connect && !s.requested {
+        for i in 0..s.three.inputs.len() {
+            if s.three.inputs[i].kind == .Connect {
+                let request = s.three.inputs.swap_remove(i) catch { _ => fail .Protocol }
+                h3_frames(mut s, mut request)?
+                s.three.inputs.push(move request)
+                break
+            }
+        }
+    }
+}

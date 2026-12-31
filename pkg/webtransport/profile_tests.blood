@@ -1,0 +1,98 @@
+namespace webtransport
+
+test "both H3 roles select the highest common version or reject disjoint profiles" {
+    for client in [Profile.Auto, Profile.Previous, Profile.Current] {
+        for server in [Profile.Auto, Profile.Previous, Profile.Current] {
+            let cc = config_for(true, false)
+            let sc = config_for(true, true)
+            cc.profile = client
+            sc.profile = server
+            let c = Session.new(cc)?
+            let s = Session.new(sc)?
+            if client != .Auto && server != .Auto && client != server {
+                assert (try transfer(mut c, mut s, true)) is .Err(.Requirements)
+                assert (try transfer(mut s, mut c, true)) is .Err(.Requirements)
+                assert !c.is_connected() && !s.is_connected()
+                assert c.negotiated().is_none() && s.negotiated().is_none()
+                continue
+            }
+            establish(mut c, mut s, true)?
+            let .Some(a) = c.negotiated() else { fail Error.Protocol }
+            let .Some(b) = s.negotiated() else { fail Error.Protocol }
+            let older = client == .Previous || server == .Previous
+            assert a.draft == (if older { 16 } else { 17 })
+            assert a.profile == (if older { Profile.Previous } else { Profile.Current })
+            assert a.draft == b.draft && a.profile == b.profile
+            assert a.unreliable && b.unreliable && a.reset_stream_at && b.reset_stream_at
+            c.datagram(b"ok")?
+            transfer(mut c, mut s, false)?
+            let events = s.take_events()
+            assert events.len() == 1 && events[0].kind == .Datagram
+            assert events[0].data.to_str()? == "ok"
+        }
+    }
+}
+
+test "H3 version choice is independent of SETTINGS order" {
+    for reverse in [false, true] {
+        let c = Session.new(config_for(true, false))?
+        let _ = c.take_output()
+        let body = if reverse {
+            b"\x00\x04\x0e\x08\x01\x33\x01\xac\x7c\xf0\x00\x01\xa0\xb8\x93\x3b\x01"
+        } else {
+            b"\x00\x04\x0e\x08\x01\x33\x01\xa0\xb8\x93\x3b\x01\xac\x7c\xf0\x00\x01"
+        }
+        c.receive(3, body, false)?
+        assert c.config.profile == .Current
+        let out = c.take_output()
+        assert out.len() == 1 && out[0].id == 0
+    }
+}
+
+test "a Proxygen exception must be explicitly selected and never replaces a disabled setting" {
+    for server in [true, false] {
+        let cfg = config_for(false, server)
+        cfg.profile = .Proxygen
+        assert (try Session.new(cfg)).is_err()
+    }
+    let cfg = config_for(true, false)
+    cfg.profile = .Proxygen
+    assert (try Session.new(cfg)).is_err()
+    for p in [Profile.Auto, Profile.Current, Profile.Previous, Profile.Proxygen] {
+        let sc = config_for(true, true)
+        sc.profile = p
+        let s = Session.new(sc)?
+        // DATAGRAM and all three limits plus explicit WT_ENABLED = 0.
+        assert (try s.receive(2, b"\x00\x04\x10\x33\x01\x6b\x61\x01\x6b\x64\x01\x6b\x65\x01\xac\x7c\xf0\x00\x00", false)) is .Err(.Requirements)
+        assert s.is_closed()
+        let other = Session.new(sc)?
+        assert (try other.receive(2, b"\x00\x04\x05\x33\x01\x6b\x61\x01", false)) is .Err(.Requirements)
+        assert other.is_closed()
+    }
+}
+
+test "HTTP/2 later settings cannot change the FIN encoding on a live session" {
+    for old in [false, true] {
+        let sc = config_for(false, true)
+        if old { sc.profile = .Previous }
+        let c = Session.new(config_for(false, false))?
+        let s = Session.new(sc)?
+        establish(mut c, mut s, true)?
+        let body: Vec<u8> = []
+        setting(mut body, if old { 0x2b67 } else { 0x2b60 }, 1)
+        h2_frame(mut s, 4, 0, 0, body.view_of())?
+        transfer(mut s, mut c, true)?
+        // Consume the ACK for the injected frame. It is outside the peer's
+        // normal one-SETTINGS exchange.
+        let ack = c.take_output()
+        assert ack.len() == 1 && ack[0].data[3] == 4 && ack[0].data[4] == 1
+        let .Some(n) = c.negotiated() else { fail Error.Protocol }
+        assert n.profile == (if old { Profile.Previous } else { Profile.Current })
+        assert !n.unreliable
+        let id = c.open_stream(false)?
+        c.send(id, b"end", true)?
+        transfer(mut c, mut s, true)?
+        let ev = s.take_events()
+        assert ev.len() == 2 && !ev[0].fin && ev[1].fin && ev[1].data.to_str()? == "end"
+    }
+}

@@ -1,0 +1,216 @@
+namespace webtransport
+
+priv fn config_for(h3: bool, server: bool) -> Config {
+    Config { server, h3, authority: "localhost:41942", origin: "https://localhost", max_datagram: 1150, reset_stream_at: h3 }
+}
+
+priv fn feed(mut s: Session, w: Wire, split: bool) fails { Error } {
+    match w.kind {
+        .Stream => {
+            if split && !w.data.is_empty() {
+                for i in 0..w.data.len() {
+                    s.receive(w.id, w.data.view_range(i, i + 1), w.fin && i + 1 == w.data.len())?
+                }
+            } else { s.receive(w.id, w.data.view_of(), w.fin)? }
+        }
+        .Datagram => s.receive_datagram(w.data.view_of())?,
+        .Stop => s.receive_stop(w.id, w.code)?,
+        .ResetAt => s.receive_reset(w.id, w.code, w.reliable_size)?,
+    }
+}
+
+priv fn transfer(mut a: Session, mut b: Session, split: bool) fails { Error } {
+    let wire = a.take_output()
+    for w in wire { feed(mut b, w, split)? }
+}
+
+priv fn establish(mut client: Session, mut server: Session, split: bool) fails { Error } {
+    transfer(mut client, mut server, split)?
+    transfer(mut server, mut client, split)?
+    transfer(mut client, mut server, split)?
+    transfer(mut server, mut client, split)?
+    assert client.is_connected() && server.is_connected()
+    let a = client.take_events()
+    let b = server.take_events()
+    assert a.len() == 1 && a[0].kind == .Connected && a[0].code == 200
+    assert b.len() == 1 && b[0].kind == .Connected && b[0].code == 200
+}
+
+test "both bindings accept fragmented extended CONNECT and carry duplex data, uni, datagrams, drain, close" {
+    for h3 in [true, false] {
+        let c = Session.new(config_for(h3, false))?
+        let s = Session.new(config_for(h3, true))?
+        assert (try c.datagram(b"early")).is_err()
+        assert (try s.open_stream(false)).is_err()
+        establish(mut c, mut s, true)?
+        let .Some(n) = c.negotiated() else { assert false; return }
+        assert n.draft == (if h3 { 17 } else { 16 }) && n.unreliable == h3 && n.flow_control
+        let id = c.open_stream(false)?
+        assert id == (if h3 { 4 } else { 0 })
+        c.send(id, b"attack", false)?
+        c.datagram(b"pos")?
+        transfer(mut c, mut s, false)?
+        let ingress = s.take_events()
+        assert ingress.len() == 3 && ingress[0].id == id && ingress[0].kind == .Stream
+        assert ingress[1].data.to_str()? == "attack" && !ingress[1].fin
+        assert ingress[2].kind == .Datagram && ingress[2].data.to_str()? == "pos"
+        s.send(id, b"hit", true)?
+        let bulk = s.open_stream(true)?
+        s.send(bulk, b"map", true)?
+        transfer(mut s, mut c, false)?
+        let reply = c.take_events()
+        assert reply.len() == 3 && reply[0].id == id && reply[0].data.to_str()? == "hit" && reply[0].fin
+        assert reply[2].id == bulk && reply[2].data.to_str()? == "map" && reply[2].fin
+        assert (try c.send(bulk, b"bad", false)).is_err()
+        c.send(id, b"", true)?
+        assert (try c.send(id, b"after fin", false)).is_err()
+        c.drain()?
+        transfer(mut c, mut s, false)?
+        assert s.is_draining()
+        let drained = s.take_events()
+        assert drained.len() == 2 && drained[0].fin && drained[1].kind == .Drain
+        s.close(1234, "bye")?
+        transfer(mut s, mut c, true)?
+        let closed = c.take_events()
+        assert closed.len() == 1 && closed[0].kind == .Closed
+        assert closed[0].code == 1234 && closed[0].data.to_str()? == "bye"
+        assert c.is_closed() && s.is_closed()
+        transfer(mut c, mut s, false)?
+        assert (try c.datagram(b"late")).is_err()
+        assert (try c.open_stream(true)).is_err()
+    }
+}
+
+test "both bindings reject an untrusted Origin over a successful transport" {
+    for h3 in [true, false] {
+        let bad = config_for(h3, false)
+        bad.origin = "https://elsewhere.invalid"
+        let c = Session.new(bad)?
+        let s = Session.new(config_for(h3, true))?
+        transfer(mut c, mut s, true)?
+        transfer(mut s, mut c, true)?
+        transfer(mut c, mut s, true)?
+        transfer(mut s, mut c, true)?
+        assert c.is_closed() && s.is_closed()
+        let e = c.take_events()
+        assert e.len() == 1 && e[0].kind == .Rejected && e[0].code == 403
+        assert (try c.open_stream(false)).is_err()
+    }
+}
+
+test "stream count, session and per-stream windows replenish and a blocked write has no partial effect" {
+    for h3 in [true, false] {
+        let c = Session.new(config_for(h3, false))?
+        let config = config_for(h3, true)
+        config.bidi_streams = 1
+        config.session_window = 8
+        config.stream_window = 6
+        let s = Session.new(config)?
+        establish(mut c, mut s, false)?
+        let id = c.open_stream(false)?
+        assert (try c.open_stream(false)).is_err()
+        assert (try c.send(id, b"123456789", false)).is_err()
+        if !h3 { assert (try c.send(id, b"1234567", false)).is_err() }
+        c.send(id, b"123456", false)?
+        assert (try c.send(id, b"abc", false)).is_err()
+        transfer(mut c, mut s, false)?
+        let received = s.take_events()
+        assert received.len() == 2 && received[1].data.to_str()? == "123456"
+        transfer(mut s, mut c, false)?
+        c.send(id, b"abc", true)?
+        transfer(mut c, mut s, false)?
+        s.send(id, b"", true)?
+        transfer(mut s, mut c, false)?
+        assert c.open_stream(false)? == id + 4
+    }
+}
+
+test "HTTP/3 DATAGRAM is a QUIC output, loss and reordering leave the reliable stream intact" {
+    let c = Session.new(config_for(true, false))?
+    let s = Session.new(config_for(true, true))?
+    establish(mut c, mut s, false)?
+    let id = c.open_stream(false)?
+    c.datagram(b"position1")?
+    c.datagram(b"position2")?
+    c.send(id, b"ranged", false)?
+    c.datagram(b"position3")?
+    let frames = c.take_output()
+    assert frames.len() == 5 && frames[1].kind == .Datagram && frames[3].kind == .Stream
+    assert frames[1].data[0] == 0 && frames[1].data.len() == 10
+    for idx in [0u64, 4u64, 3u64, 2u64] { feed(mut s, frames[idx], false)? }
+    let e = s.take_events()
+    assert e.len() == 4 && e[1].data.to_str()? == "position3" && e[2].data.to_str()? == "ranged"
+    assert e[3].data.to_str()? == "position2"
+    let max = Vec.zeroed_u8(c.datagram_limit())
+    c.datagram(max.view_of())?
+    max.push_byte(0)
+    assert (try c.datagram(max.view_of())).is_err()
+    c.send(id, b"ok", true)?
+    transfer(mut c, mut s, false)?
+    let tail = s.take_events()
+    assert tail.len() == 2 && tail[0].data.len() == 1149 && tail[1].data.to_str()? == "ok"
+}
+
+test "HTTP/3 requires both QUIC features" {
+    let config = config_for(true, false)
+    config.reset_stream_at = false
+    assert (try Session.new(config)).is_err()
+    config.reset_stream_at = true
+    config.max_datagram = 0
+    assert (try Session.new(config)).is_err()
+}
+
+test "H3 stream reset maps error codes, preserves its reliable prefix and charges final bytes" {
+    for code in [0u32, 29u32, 30u32, 31u32, 0xffff_ffffu32] {
+        let .Some(decoded) = application_error(h3_error(code)) else { assert false; return }
+        assert decoded == code
+    }
+    assert application_error(0x52e4a40fa8db + 30).is_none()
+    let c = Session.new(config_for(true, false))?
+    let s = Session.new(config_for(true, true))?
+    establish(mut c, mut s, false)?
+    let id = c.open_stream(true)?
+    c.send(id, b"abcdefghi", false)?
+    c.reset(id, 30, 4)?
+    let frames = c.take_output()
+    assert frames.len() == 3 && frames[2].kind == .ResetAt && frames[2].reliable_size == 7
+    feed(mut s, frames[0], true)?
+    s.receive(id, b"abcd", false)?
+    s.receive_reset(id, frames[2].code, 12)?
+    let e = s.take_events()
+    assert e.len() == 3 && e[2].kind == .Reset && e[2].code == 30 && e[2].has_code
+    assert s.rx == 9
+}
+
+test "H2 stop sending causes an ordered reset reporting all sent bytes" {
+    let c = Session.new(config_for(false, false))?
+    let s = Session.new(config_for(false, true))?
+    establish(mut c, mut s, false)?
+    let id = c.open_stream(true)?
+    c.send(id, b"message", false)?
+    transfer(mut c, mut s, true)?
+    s.stop(id, 77)?
+    transfer(mut s, mut c, true)?
+    let stopped = c.take_events()
+    assert stopped.len() == 1 && stopped[0].kind == .Stop && stopped[0].code == 77
+    transfer(mut c, mut s, true)?
+    let reset = s.take_events()
+    assert reset.len() == 3 && reset[2].kind == .Reset && reset[2].code == 77
+    assert (try c.send(id, b"no", false)).is_err()
+}
+
+test "STOP_SENDING on CONNECT may overtake the peer's WT_CLOSE_SESSION" {
+    let c = Session.new(config_for(true, false))?
+    let s = Session.new(config_for(true, true))?
+    establish(mut c, mut s, false)?
+    c.close(42, "end")?
+    s.receive_stop(0, WT_SESSION_GONE)?
+    assert s.take_events().is_empty() && !s.is_connected()
+    assert (try s.open_stream(true)).is_err()
+    let reset = s.take_output()
+    assert reset.len() == 1 && reset[0].kind == .ResetAt && reset[0].id == 0
+    transfer(mut c, mut s, true)?
+    let e = s.take_events()
+    assert e.len() == 1 && e[0].kind == .Closed && e[0].code == 42 && e[0].data.to_str()? == "end"
+    assert s.take_output().is_empty()
+}

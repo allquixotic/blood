@@ -1,0 +1,360 @@
+namespace webtransport
+
+priv fn initiated_here(s: Session, id: u64) -> bool { ((id & 1) != 0) == s.config.server }
+
+priv fn stream_index(s: Session, id: u64) -> Option<u64> {
+    for i in 0..s.streams.len() {
+        if s.streams[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn known_stream(s: Session, id: u64) -> u64 fails { Error } {
+    let .Some(i) = stream_index(s, id) else { fail .StreamState }
+    i
+}
+
+// IDs with the same initiator and direction advance by four. Compact completed
+// remote IDs into disjoint ranges so an old ID cannot silently reopen on H2.
+// Local IDs never need this history, since open_stream is strictly monotonic.
+priv fn retired(s: Session, id: u64) -> bool {
+    for span in s.retired {
+        if span.first % 4 == id % 4 && id >= span.first && id <= span.last { return true }
+    }
+    false
+}
+
+priv fn retire(mut s: Session, id: u64) fails { Error } {
+    if initiated_here(s, id) { return }
+    let span = Retired { first: id, last: id }
+    let i: u64 = 0
+    while i < s.retired.len() {
+        let old = s.retired[i]
+        if old.last + 4 == span.first || span.last + 4 == old.first {
+            span.first = std.num.min(span.first, old.first)
+            span.last = std.num.max(span.last, old.last)
+            let _ = s.retired.swap_remove(i) catch { _ => fail .StreamState }
+        } else { i += 1 }
+    }
+    if s.retired.len() >= MAX_STREAMS { fail .ResourceLimit }
+    s.retired.push(span)
+}
+
+priv fn reserve_channel(mut s: Session) fails { Error } {
+    if s.streams.len() < MAX_STREAMS { return }
+    let i: u64 = 0
+    while i < s.streams.len() {
+        let st = s.streams[i]
+        if st.tx_done && st.rx_done {
+            retire(mut s, st.id)?
+            let _ = s.streams.swap_remove(i) catch { _ => fail .StreamState }
+        } else { i += 1 }
+    }
+    if s.streams.len() >= MAX_STREAMS { fail .ResourceLimit }
+}
+
+priv fn new_stream(s: Session, id: u64) -> Channel {
+    let local = initiated_here(s, id)
+    let uni = id & 2 != 0
+    let stream = Channel { id, tx_done: uni && !local, rx_done: uni && local }
+    if !s.config.h3 {
+        stream.tx_limit = if uni { s.peer.stream_uni } else if local { s.peer.stream_remote } else { s.peer.stream_local }
+        stream.rx_limit = if uni { s.local.stream_uni } else if local { s.local.stream_local } else { s.local.stream_remote }
+    }
+    stream
+}
+
+priv fn incoming(mut s: Session, id: u64, header: u64) -> u64 fails { Error } {
+    if stream_index(s, id) is .Some(i) { return i }
+    if initiated_here(s, id) || retired(s, id) { fail .StreamState }
+    let uni = (id & 2) != 0
+    let limit = if uni { s.local.uni } else { s.local.bidi }
+    let count = if uni { s.rx_uni } else { s.rx_bidi }
+    if s.flow && (count >= limit || (!s.config.h3 && id / 4 >= limit)) { fail .FlowControl }
+    reserve_channel(mut s)?
+    let st = new_stream(s, id)
+    st.rx_header = header
+    if uni { s.rx_uni += 1 } else { s.rx_bidi += 1 }
+    s.streams.push(st)
+    s.streams.len() - 1
+}
+
+priv fn sendable(s: Session, bytes: u64) fails { Error } {
+    if bytes > MAX_FRAME - 16 { fail .Argument }
+    if s.output.len() >= MAX_APP_RECORDS || s.queued + s.two.pending.len() + bytes > MAX_APP_BYTES {
+        fail .Blocked
+    }
+}
+
+/// Open one application stream. Prefixes and empty opening capsules are emitted
+/// immediately, permitting the recipient to send on a new bidirectional stream.
+pub fn Session.open_stream(mut s: Session, uni: bool) -> u64 fails { Error } {
+    ensure_open(s)?
+    sendable(s, 0)?
+    let count = if uni { s.tx_uni } else { s.tx_bidi }
+    let limit = if uni { s.peer.uni } else { s.peer.bidi }
+    if s.flow && count >= limit {
+        // One advisory capsule per exhausted grant, even if a writer
+        // polls repeatedly while waiting for the next MAX_STREAMS.
+        if uni && !s.uni_blocked {
+            credit(mut s, UNI_BLOCKED, 0, limit)?
+            s.uni_blocked = true
+        } else if !uni && !s.bidi_blocked {
+            credit(mut s, BIDI_BLOCKED, 0, limit)?
+            s.bidi_blocked = true
+        }
+        fail .Blocked
+    }
+    if count >= MAX_STREAM_COUNT - 1 { fail .ResourceLimit }
+    reserve_channel(mut s)?
+    let id: u64 = count * 4
+    if s.config.server { id += 1 }
+    if uni { id += 2 }
+    // Reserve the outbound control stream, plus the client's CONNECT stream.
+    if s.config.h3 && (uni || !s.config.server) { id += 4 }
+    let st = new_stream(s, id)
+    let out = std.bytes.Bytes.new()
+    if s.config.h3 {
+        let _ = encode_varint(if uni { 0x54 } else { 0x41 }, mut out)?
+        let _ = encode_varint(s.sid, mut out)?
+        st.tx_header = out.len()
+        queue(mut s, Wire { id, data: out.into_vec() })?
+    } else {
+        let _ = encode_varint(id, mut out)?
+        let tag = stream_tag(s, false)
+        send_capsule(mut s, tag, out.view_of(), false)?
+    }
+    if uni { s.tx_uni += 1 } else { s.tx_bidi += 1 }
+    s.streams.push(st)
+    id
+}
+
+pub fn Session.send(mut s: Session, id: u64, data: [u8], fin: bool) fails { Error } {
+    ensure_open(s)?
+    let index = known_stream(s, id)?
+    let st = s.streams[index]
+    if st.tx_done || st.tx_stop { fail .StreamState }
+    if data.is_empty() && !fin { return }
+    sendable(s, data.len())?
+    if s.flow && data.len() > s.peer.data - s.tx {
+        if !s.data_blocked {
+            let limit = s.peer.data
+            credit(mut s, DATA_BLOCKED, 0, limit)?
+            s.data_blocked = true
+        }
+        fail .Blocked
+    }
+    if data.len() > st.tx_limit - st.tx { fail .Blocked }
+    if s.config.h3 {
+        queue(mut s, Wire { id, data: data.to_vec(), fin })?
+    } else {
+        let body = std.bytes.Bytes.new()
+        let _ = encode_varint(id, mut body)?
+        body.push_bytes(data)
+        let tag = stream_tag(s, fin)
+        send_capsule(mut s, tag, body.view_of(), false)?
+    }
+    s.tx += data.len()
+    s.streams[index].tx += data.len()
+    s.streams[index].tx_done = fin
+    if fin { return_stream_credit(mut s, index)? }
+}
+
+priv fn return_stream_credit(mut s: Session, index: u64) fails { Error } {
+    let st = s.streams[index]
+    if !s.flow || st.credited || !st.tx_done || !st.rx_done || initiated_here(s, st.id) { return }
+    s.streams[index].credited = true
+    if st.id & 2 != 0 {
+        if s.local.uni < MAX_STREAM_COUNT {
+            s.local.uni += 1
+            credit(mut s, MAX_UNI, 0, s.local.uni)?
+        }
+    } else if s.local.bidi < MAX_STREAM_COUNT {
+        s.local.bidi += 1
+        credit(mut s, MAX_BIDI, 0, s.local.bidi)?
+    }
+}
+
+priv fn account_bytes(mut s: Session, index: u64, n: u64) fails { Error } {
+    let st = s.streams[index]
+    if n > st.rx_limit - st.rx || (s.flow && n > s.local.data - s.rx) { fail .FlowControl }
+    s.streams[index].rx += n
+    s.rx += n
+    if !s.flow { return }
+    let window = s.config.session_window.to_u64()
+    if s.local.data - s.rx <= window / 2 {
+        let next = std.num.min(s.rx + window, MAX_VARINT)
+        if next > s.local.data {
+            credit(mut s, MAX_DATA, 0, next)?
+            s.local.data = next
+        }
+    }
+    if s.config.h3 || st.rx_done || st.rx_stop { return }
+    let per_stream = s.config.stream_window.to_u64()
+    if st.rx_limit - st.rx - n <= per_stream / 2 {
+        let next = std.num.min(st.rx + n + per_stream, MAX_VARINT)
+        if next > st.rx_limit {
+            credit(mut s, MAX_STREAM_DATA, st.id, next)?
+            s.streams[index].rx_limit = next
+        }
+    }
+}
+
+priv fn receive_stream(mut s: Session, index: u64, data: [u8], fin: bool) fails { Error } {
+    let st = s.streams[index]
+    if st.rx_done { fail .StreamState }
+    s.streams[index].rx_done = fin
+    account_bytes(mut s, index, data.len())?
+    if !st.rx_stop {
+        emit(mut s, Event { kind: .Stream, id: st.id, data: data.to_vec(), fin })?
+    }
+    if fin { return_stream_credit(mut s, index)? }
+}
+
+/// WebTransport H3 §4.4 reserves the intervening HTTP/3 grease codepoints.
+pub fn h3_error(code: u32) -> u64 { 0x52e4a40fa8db + code.to_u64() + code.to_u64() / 30 }
+
+pub fn application_error(code: u64) -> Option<u32> {
+    if code < 0x52e4a40fa8db || code > 0x52e5ac983162 || is_grease_id(code) { return .None }
+    let offset = code - 0x52e4a40fa8db
+    .Some((offset - offset / 31).to_u32())
+}
+
+priv fn code_capsule(mut s: Session, t: u64, id: u64, code: u64, size: u64) fails { Error } {
+    let body = std.bytes.Bytes.new()
+    let _ = encode_varint(id, mut body)?
+    let _ = encode_varint(code, mut body)?
+    if t == RESET { let _ = encode_varint(size, mut body)? }
+    send_capsule(mut s, t, body.view_of(), false)?
+}
+
+/// keep_bytes excludes the H3 stream prefix. H2 cannot discard bytes that
+/// already entered TCP, so its reset reliably describes the full sent count.
+pub fn Session.reset(mut s: Session, id: u64, code: u32, keep_bytes: u64) fails { Error } {
+    ensure_open(s)?
+    let index = known_stream(s, id)?
+    let st = s.streams[index]
+    if st.tx_done { fail .StreamState }
+    if keep_bytes > st.tx { fail .Argument }
+    if s.config.h3 {
+        queue(mut s, Wire { kind: .ResetAt, id, code: h3_error(code), reliable_size: st.tx_header + keep_bytes })?
+    } else {
+        code_capsule(mut s, RESET, id, code.to_u64(), st.tx)?
+    }
+    s.streams[index].tx_done = true
+    return_stream_credit(mut s, index)?
+}
+
+pub fn Session.stop(mut s: Session, id: u64, code: u32) fails { Error } {
+    ensure_open(s)?
+    let index = known_stream(s, id)?
+    let st = s.streams[index]
+    if st.rx_done || st.rx_stop { fail .StreamState }
+    if s.config.h3 {
+        queue(mut s, Wire { kind: .Stop, id, code: h3_error(code) })?
+    } else { code_capsule(mut s, STOP, id, code.to_u64(), 0)? }
+    s.streams[index].rx_stop = true
+}
+
+priv fn peer_reset(mut s: Session, index: u64, code: u64, has_code: bool, size: u64) fails { Error } {
+    let st = s.streams[index]
+    if st.rx_done || size < st.rx || (!s.config.h3 && size != st.rx) { fail .StreamState }
+    s.streams[index].rx_done = true
+    account_bytes(mut s, index, size - st.rx)?
+    emit(mut s, Event { kind: .Reset, id: st.id, code, has_code })?
+    return_stream_credit(mut s, index)?
+}
+
+priv fn peer_stop(mut s: Session, index: u64, code: u64, has_code: bool) fails { Error } {
+    let st = s.streams[index]
+    if st.tx_stop && s.config.h3 { return }
+    if st.tx_stop || ((st.id & 2) != 0 && !initiated_here(s, st.id)) { fail .StreamState }
+    s.streams[index].tx_stop = true
+    emit(mut s, Event { kind: .Stop, id: st.id, code, has_code })?
+    if st.tx_done { return }
+    if s.config.h3 {
+        let raw = if has_code { h3_error(code.to_u32()) } else { code }
+        queue(mut s, Wire { kind: .ResetAt, id: st.id, code: raw, reliable_size: st.tx_header })?
+        s.streams[index].tx_done = true
+        return_stream_credit(mut s, index)?
+    } else { s.reset(st.id, code.to_u32(), 0)? }
+}
+
+/// Call after QUIC has delivered its guaranteed reliable prefix. Final size
+/// includes the stream header and any bytes that were never retransmitted.
+pub fn Session.receive_reset(mut s: Session, id: u64, code: u64, final_size: u64) fails { Error } {
+    if !s.config.h3 || id > MAX_VARINT || code > MAX_VARINT || final_size > MAX_VARINT { fail .Argument }
+    if s.terminal { fail .Closed }
+    h3_reset(mut s, id, code, final_size) catch { e => {
+        fail terminate(mut s, e)
+    }}
+}
+
+priv fn h3_reset(mut s: Session, id: u64, code: u64, final_size: u64) fails { Error } {
+    if s.closed { return }
+    if id == s.sid && s.requested { return finish(mut s, code, b"", false)? }
+    for i in 0..s.three.inputs.len() {
+        if s.three.inputs[i].id != id { continue }
+        match s.three.inputs[i].kind {
+            .Control | .Encoder | .Decoder => fail .CriticalStream,
+            .Data => {
+                let pending = s.three.inputs[i]
+                if pending.fin || pending.reset_code.is_some() ||
+                    pending.header + pending.data.len() > final_size { fail .StreamState }
+                s.three.inputs[i].reset_code = .Some(code)
+                s.three.inputs[i].final_size = final_size
+                return
+            }
+            .Connect => return finish(mut s, code, b"", false)?,
+            .Ignore | .Prefix => {
+                let _ = s.three.inputs.swap_remove(i) catch { _ => fail .StreamState }
+                return
+            }
+        }
+    }
+    // A regular RESET_STREAM can arrive before any stream type is available.
+    if !initiated_here(s, id) && stream_index(s, id).is_none() { return }
+    let index = known_stream(s, id)?
+    let header = s.streams[index].rx_header
+    if final_size < header { fail .StreamState }
+    let app = application_error(code)
+    peer_reset(mut s, index, if app is .Some(n) { n.to_u64() } else { code }, app.is_some(), final_size - header)?
+}
+
+pub fn Session.receive_stop(mut s: Session, id: u64, code: u64) fails { Error } {
+    if !s.config.h3 || id > MAX_VARINT || code > MAX_VARINT { fail .Argument }
+    if s.terminal { fail .Closed }
+    h3_stop(mut s, id, code) catch { e => {
+        fail terminate(mut s, e)
+    }}
+}
+
+priv fn h3_stop(mut s: Session, id: u64, code: u64) fails { Error } {
+    if s.closed { return }
+    if id == (if s.config.server { 3 } else { 2 }) { fail .CriticalStream }
+    if id == s.sid && s.requested {
+        // STOP_SENDING may overtake the peer's WT_CLOSE_SESSION. Reset only
+        // our sending half, preserving the application close reason (H3 §6).
+        if s.three.connect_stopped { return }
+        queue(mut s, Wire { kind: .ResetAt, id, code })?
+        s.three.connect_stopped = true
+        if code == WT_SESSION_GONE && s.connected { return }
+        return finish(mut s, code, b"", false)?
+    }
+    if !initiated_here(s, id) && stream_index(s, id).is_none() {
+        if (id & 2) != 0 { fail .StreamState }
+        if retired(s, id) { return }
+        for i in 0..s.three.inputs.len() {
+            if s.three.inputs[i].id == id {
+                s.three.inputs[i].stop_code = .Some(code)
+                return
+            }
+        }
+        if s.three.inputs.len() >= 64 { fail .ResourceLimit }
+        s.three.inputs.push(Input { id, stop_code: .Some(code) })
+        return
+    }
+    let index = known_stream(s, id)?
+    let app = application_error(code)
+    peer_stop(mut s, index, if app is .Some(n) { n.to_u64() } else { code }, app.is_some())?
+}

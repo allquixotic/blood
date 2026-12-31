@@ -1,0 +1,244 @@
+// Adapted from quic-go/webtransport-go v0.14.0. See the upstream test names
+// below. These are Blood protocol tests. The independent Go peer runs separately.
+// Copyright 2022 Marten Seemann
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this
+// software and associated documentation files (the "Software"), to deal in the Software
+// without restriction, including without limitation the rights to use, copy, modify, merge,
+// publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+// to whom the Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all copies or
+// substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+// PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+// FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+
+namespace webtransport
+
+// integrationtests/flow_control_test.go, TestStreamFlowControl. Blood returns
+// Blocked synchronously. Reattempting at each boundary replaces Go's waiters.
+test "webtransport-go both stream classes block at two until the last half closes" {
+    for server_opens in [false, true] {
+        for uni in [false, true] {
+            let config = config_for(true, !server_opens)
+            config.uni_streams = 2
+            config.bidi_streams = 2
+            config.session_window = 1024
+            let sender = Session.new(config_for(true, server_opens))?
+            let receiver = Session.new(config)?
+            if server_opens { establish(mut receiver, mut sender, false)? }
+            else { establish(mut sender, mut receiver, false)? }
+            let first = sender.open_stream(uni)?
+            assert sender.open_stream(uni)? == first + 4
+            assert (try sender.open_stream(uni)) is .Err(.Blocked)
+            sender.send(first, b"flow control", true)?
+            assert (try sender.open_stream(uni)) is .Err(.Blocked)
+            transfer(mut sender, mut receiver, false)?
+            let accepted = receiver.take_events()
+            assert accepted.len() == 3 && accepted[2].id == first && accepted[2].fin
+            assert accepted[2].data.to_str()? == "flow control"
+            assert (try sender.open_stream(uni)) is .Err(.Blocked)
+            if !uni {
+                transfer(mut receiver, mut sender, false)?
+                assert (try sender.open_stream(false)) is .Err(.Blocked)
+                receiver.send(first, b"", true)?
+            }
+            transfer(mut receiver, mut sender, true)?
+            assert sender.open_stream(uni)? == first + 8
+            assert (try sender.open_stream(uni)) is .Err(.Blocked)
+            let _ = sender.open_stream(!uni)?
+        }
+    }
+}
+
+// integrationtests/flow_control_test.go, TestDataFlowControl. Drive each
+// five-byte write explicitly because Session.send accepts a complete record.
+test "webtransport-go a ten byte transfer pauses at five and resumes exactly once" {
+    let config = config_for(true, true)
+    config.session_window = 5
+    config.uni_streams = 1
+    let c = Session.new(config_for(true, false))?
+    let s = Session.new(config)?
+    establish(mut c, mut s, false)?
+    let id = c.open_stream(true)?
+    c.send(id, b"01234", false)?
+    assert (try c.send(id, b"56789", true)) is .Err(.Blocked)
+    transfer(mut c, mut s, false)?
+    assert (try c.send(id, b"56789", true)) is .Err(.Blocked)
+    transfer(mut s, mut c, true)?
+    c.send(id, b"56789", true)?
+    transfer(mut c, mut s, false)?
+    let input = s.take_events()
+    assert input.len() == 3 && input[0].id == id && input[0].data.is_empty()
+    assert !input[1].fin && input[1].data.to_str()? == "01234"
+    assert input[2].fin && input[2].data.to_str()? == "56789"
+}
+
+// integrationtests/flow_control_test.go, TestDataFlowControlAtZero, and
+// flow_control_test.go, TestOutgoingDataFlowControllerBlockedAtZero.
+test "webtransport-go zero data credit blocks payload but permits an empty FIN" {
+    let config = config_for(true, true)
+    config.session_window = 0
+    config.uni_streams = 1
+    let c = Session.new(config_for(true, false))?
+    let s = Session.new(config)?
+    establish(mut c, mut s, false)?
+    let id = c.open_stream(true)?
+    for _ in 0..3 { assert (try c.send(id, b"x", false)) is .Err(.Blocked) }
+    c.send(id, b"", true)?
+    transfer(mut c, mut s, false)?
+    let events = s.take_events()
+    assert events.len() == 2 && events[1].fin && events[1].id == id
+    for event in events { assert event.data.is_empty() }
+    transfer(mut s, mut c, false)?
+    let second = c.open_stream(true)?
+    assert (try c.send(second, b"y", true)) is .Err(.Blocked)
+    // WT_MAX_DATA(1) allows exactly one byte on this stream.
+    c.receive(0, b"\x00\x06\x99\x0b\x4d\x3d\x01\x01", false)?
+    c.send(second, b"y", false)?
+    assert (try c.send(second, b"z", true)) is .Err(.Blocked)
+}
+
+// flow_control_test.go, TestOutgoingDataFlowController and the send stream
+// data flow control update cases. A grant is cumulative across streams.
+test "webtransport-go shared grant cannot be spent twice across active streams" {
+    let config = config_for(true, true)
+    config.session_window = 10
+    let c = Session.new(config_for(true, false))?
+    let s = Session.new(config)?
+    establish(mut c, mut s, false)?
+    let a = c.open_stream(false)?
+    let b = c.open_stream(true)?
+    c.send(a, b"abcd", false)?
+    assert (try c.send(b, b"0123456789", true)) is .Err(.Blocked)
+    c.send(b, b"012345", true)?
+    assert (try c.send(a, b"e", false)) is .Err(.Blocked)
+    transfer(mut c, mut s, false)?
+    let received = s.take_events()
+    assert received.len() == 4
+    assert received[2].id == a && received[2].data.to_str()? == "abcd"
+    assert received[3].id == b && received[3].data.to_str()? == "012345"
+    transfer(mut s, mut c, true)?
+    let .Some(limits) = c.negotiated() else { fail Error.Protocol }
+    assert limits.peer_data == 20
+    c.send(a, b"0123456789", false)?
+    assert (try c.send(a, b"!", true)) is .Err(.Blocked)
+}
+
+// capsule_test.go, TestDataBlockedCapsuleRoundTrip, TestStreamsBlockedCapsuleRoundTrip,
+// TestMaxDataCapsuleRoundTrip and TestMaxStreamsCapsuleRoundTrip. Literal DATA
+// frames exercise receipt independently of the local capsule writer.
+test "webtransport-go blocked notices preserve peer credit and later grants are independent" {
+    let config = config_for(true, true)
+    config.session_window = 5
+    let c = Session.new(config_for(true, false))?
+    let s = Session.new(config)?
+    establish(mut c, mut s, false)?
+    // WT_DATA_BLOCKED(1337), WT_STREAMS_BLOCKED_BIDI(42), WT_STREAMS_BLOCKED_UNI(1337).
+    c.receive(0, b"\x00\x14\x99\x0b\x4d\x41\x02\x45\x39\x99\x0b\x4d\x43\x01\x2a\x99\x0b\x4d\x44\x02\x45\x39", false)?
+    let .Some(before) = c.negotiated() else { fail Error.Protocol }
+    assert before.peer_data == 5 && before.peer_bidi == 16 && before.peer_uni == 16
+    assert c.take_events().is_empty()
+    // The same three values in MAX capsules, split inside the first varint.
+    c.receive(0, b"\x00\x14\x99\x0b\x4d\x3d\x02\x45", false)?
+    assert c.negotiated() == .Some(before)
+    c.receive(0, b"\x39\x99\x0b\x4d\x3f\x01\x2a\x99\x0b\x4d\x40\x02\x45\x39", false)?
+    let .Some(after) = c.negotiated() else { fail Error.Protocol }
+    assert after.peer_data == 1337 && after.peer_bidi == 42 && after.peer_uni == 1337
+    assert c.take_events().is_empty()
+}
+
+// streams_map_outgoing_test.go, TestOutgoingStreamsMapUpdateStreamLimitDuplicateAndDecrease.
+test "webtransport-go duplicate and decreasing stream grants fail for both directions" {
+    for tag in [0x3fu8, 0x40u8] {
+        for limit in [16u8, 15u8] {
+            let c = Session.new(config_for(true, false))?
+            let s = Session.new(config_for(true, true))?
+            establish(mut c, mut s, false)?
+            let wire: Vec<u8> = [0, 6, 0x99, 0x0b, 0x4d, tag, 1, limit]
+            assert (try c.receive(0, wire.view_of(), false)) is .Err(.FlowControl)
+            assert c.is_closed()
+            let signals = c.take_output()
+            assert signals.len() == 2
+            for w in signals { assert w.id == 0 && w.code == 0x045d4487 }
+        }
+    }
+}
+
+// streams_map_outgoing_test.go, TestOutgoingStreamsMapBlockedCapsules.
+// The classes have independent grants. Raising one cannot rearm the other.
+test "webtransport-go stream blocked hints are once per grant and independent by class" {
+    let config = config_for(true, true)
+    config.profile = .Previous
+    config.bidi_streams = 3
+    config.uni_streams = 3
+    let c = Session.new(config_for(true, false))?
+    let s = Session.new(config)?
+    establish(mut c, mut s, false)?
+    for index in 0..3 {
+        assert c.open_stream(false)? == 4 + index * 4
+        assert c.open_stream(true)? == 6 + index * 4
+    }
+    transfer(mut c, mut s, false)?
+    for _ in 0..6 {
+        assert (try c.open_stream(false)) is .Err(.Blocked)
+        assert (try c.open_stream(true)) is .Err(.Blocked)
+    }
+    let notices = c.take_output()
+    assert notices.len() == 2
+    for i in 0..2 {
+        let expected: Vec<u8> = [0, 6, 0x99, 0x0b, 0x4d, if i == 0 { 0x43 } else { 0x44 }, 1, 3]
+        assert notices[i].kind == .Stream && notices[i].id == 0 && !notices[i].fin
+        assert notices[i].data == expected
+        feed(mut s, notices[i], true)?
+    }
+    // A cumulative grant of five opens two more streams in just one class.
+    for uni in [true, false] {
+        let grant: Vec<u8> = [0, 6, 0x99, 0x0b, 0x4d, if uni { 0x40 } else { 0x3f }, 1, 5]
+        c.receive(0, grant.view_of(), false)?
+        assert (try c.open_stream(!uni)) is .Err(.Blocked)
+        assert c.take_output().is_empty()
+        let first = c.open_stream(uni)?
+        assert c.open_stream(uni)? == first + 4
+        assert c.take_output().len() == 2
+        for _ in 0..6 { assert (try c.open_stream(uni)) is .Err(.Blocked) }
+        let next = c.take_output()
+        let expected: Vec<u8> = [0, 6, 0x99, 0x0b, 0x4d, if uni { 0x44 } else { 0x43 }, 1, 5]
+        assert next.len() == 1 && next[0].id == 0 && next[0].data == expected
+    }
+}
+
+// flow_control_test.go, TestOutgoingDataFlowController[BlockedAtZero].
+// A zero limit is a real grant. Neither retries nor a second stream may
+// produce another WT_DATA_BLOCKED until a strictly larger grant arrives.
+test "webtransport-go session data blocked sends one hint at zero and one at 1337" {
+    let config = config_for(true, false)
+    config.profile = .Previous
+    config.session_window = 0
+    let c = Session.new(config)?
+    let s = Session.new(config_for(true, true))?
+    establish(mut c, mut s, false)?
+    let a = s.open_stream(false)?
+    let b = s.open_stream(true)?
+    transfer(mut s, mut c, false)?
+    for id in [a, b, a, b] { assert (try s.send(id, b"x", false)) is .Err(.Blocked) }
+    let zero = s.take_output()
+    let blocked: Vec<u8> = [0, 6, 0x99, 0x0b, 0x4d, 0x41, 1, 0]
+    assert zero.len() == 1 && zero[0].data == blocked && zero[0].id == 0
+    feed(mut c, zero[0], true)?
+    assert (try s.send(b, b"x", false)) is .Err(.Blocked)
+    assert s.take_output().is_empty()
+    s.receive(0, b"\x00\x07\x99\x0b\x4d\x3d\x02\x45\x39", false)?
+    s.send(a, Vec.zeroed_u8(1337).view_of(), false)?
+    let payload = s.take_output()
+    assert payload.len() == 1 && payload[0].id == a && payload[0].data.len() == 1337
+    for id in [b, a, b] { assert (try s.send(id, b"x", true)) is .Err(.Blocked) }
+    let notices = s.take_output()
+    let expected: Vec<u8> = [0, 7, 0x99, 0x0b, 0x4d, 0x41, 2, 0x45, 0x39]
+    assert notices.len() == 1 && notices[0].data == expected && notices[0].id == 0
+}

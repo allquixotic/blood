@@ -1,0 +1,301 @@
+// Adapted from quic-go/webtransport-go v0.14.0. See the upstream test names
+// below. These are Blood protocol tests. The independent Go peer runs separately.
+// Copyright 2022 Marten Seemann
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy of this
+// software and associated documentation files (the "Software"), to deal in the Software
+// without restriction, including without limitation the rights to use, copy, modify, merge,
+// publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+// to whom the Software is furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all copies or
+// substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+// PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+// FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+// OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+
+namespace webtransport
+
+// Integration here pairs two Session instances at the ordered plaintext
+// boundary. The fixed endpoint advertises only webtransport-go's draft.
+// Run both role assignments so the default implementation must negotiate.
+priv fn go_pair(server_opens: bool) -> (Session, Session) fails { Error } {
+    let fixed = config_for(true, !server_opens)
+    fixed.profile = .Previous
+    let opener = Session.new(config_for(true, server_opens))?
+    let peer = Session.new(fixed)?
+    if server_opens { establish(mut peer, mut opener, true)? }
+    else { establish(mut opener, mut peer, true)? }
+    let .Some(a) = opener.negotiated() else { fail Error.Protocol }
+    let .Some(b) = peer.negotiated() else { fail Error.Protocol }
+    assert a.draft == 16 && b.draft == 16 && a.unreliable && b.unreliable
+    (opener, peer)
+}
+
+// integrationtests/webtransport_test.go, TestBidirectionalStreamsDataTransfer
+// and TestUnidirectionalStreams. Use a deterministic binary payload.
+test "webtransport-go echo 5 KiB bidi and 10 KiB uni in both roles" {
+    for server_opens in [true, false] {
+        for uni in [true, false] {
+            let (sender, receiver) = go_pair(server_opens)?
+            let payload = Vec.zeroed_u8(if uni { 10240 } else { 5120 })
+            for i in 0..payload.len() { payload[i] = ((17 * i + i / 256) % 256).to_u8() }
+            let id = sender.open_stream(uni)?
+            sender.send(id, payload.view_of(), true)?
+            transfer(mut sender, mut receiver, false)?
+            let received = receiver.take_events()
+            assert received.len() == 2 && received[0].id == id && received[0].data.is_empty()
+            assert received[1].id == id && received[1].fin && received[1].data == payload
+            let reply = if uni { receiver.open_stream(true)? } else { id }
+            receiver.send(reply, received[1].data.view_of(), true)?
+            transfer(mut receiver, mut sender, false)?
+            let echoed = sender.take_events()
+            assert echoed.len() == (if uni { 2 } else { 1 })
+            let end = echoed[echoed.len() - 1]
+            assert end.id == reply && end.data == payload && end.fin
+        }
+    }
+}
+
+// TestStreamsImmediateClose. The association prefix can arrive separately
+// from the FIN. A bidirectional stream retains its opposite half.
+test "webtransport-go immediate FIN is visible on every initiator and stream class" {
+    for server_opens in [false, true] {
+        for uni in [false, true] {
+            let (sender, receiver) = go_pair(server_opens)?
+            let id = sender.open_stream(uni)?
+            sender.send(id, b"", true)?
+            transfer(mut sender, mut receiver, true)?
+            let accepted = receiver.take_events()
+            assert accepted.len() == 2 && !accepted[0].fin && accepted[1].fin
+            for event in accepted {
+                assert event.kind == .Stream && event.id == id && event.data.is_empty()
+            }
+            if uni {
+                assert (try receiver.send(id, b"", true)) is .Err(.StreamState)
+            } else {
+                receiver.send(id, b"", true)?
+                transfer(mut receiver, mut sender, true)?
+                let reply = sender.take_events()
+                assert reply.len() == 1 && reply[0].fin && reply[0].data.is_empty()
+            }
+            assert (try sender.send(id, b"x", true)) is .Err(.StreamState)
+        }
+    }
+}
+
+// TestStreamResetError. Cancel read and write with error 127. In QUIC
+// the final size for the return reset includes the original six data bytes,
+// even though its guaranteed reliable part covers only the association header.
+test "webtransport-go cancel both halves reports code 127 and restores one stream" {
+    for server_opens in [false, true] {
+        let (sender, receiver) = go_pair(server_opens)?
+        let id = sender.open_stream(false)?
+        sender.send(id, b"foobar", false)?
+        transfer(mut sender, mut receiver, false)?
+        let input = receiver.take_events()
+        assert input.len() == 2 && input[1].data.to_str()? == "foobar"
+        receiver.stop(id, 127)?
+        receiver.reset(id, 127, 0)?
+        transfer(mut receiver, mut sender, false)?
+        let cancel = sender.take_events()
+        assert cancel.len() == 2 && cancel[0].kind == .Stop && cancel[1].kind == .Reset
+        for event in cancel { assert event.id == id && event.has_code && event.code == 127 }
+        assert (try sender.send(id, b"x", false)) is .Err(.StreamState)
+        assert (try receiver.send(id, b"x", false)) is .Err(.StreamState)
+        let ack = sender.take_output()
+        assert ack.len() == 1 && ack[0].kind == .ResetAt && ack[0].id == id
+        assert ack[0].reliable_size == 3 && ack[0].code == 0x52e4a40fa95e
+        receiver.receive_reset(id, ack[0].code, 9)?
+        let reply = receiver.take_events()
+        assert reply.len() == 1 && reply[0].kind == .Reset && reply[0].code == 127
+        transfer(mut receiver, mut sender, true)?
+        let .Some(n) = sender.negotiated() else { fail Error.Protocol }
+        assert n.peer_bidi == 17 && n.peer_uni == 16
+        assert sender.open_stream(false)? == id + 4
+    }
+}
+
+// TestShutdown and TestOpenStreamSyncShutdown. A blocked retry must
+// observe the terminal state. The reason remains visible at both ends.
+test "webtransport-go shutdown changes blocked opens to closed and preserves the reason" {
+    for uni in [false, true] {
+        let (c, s) = go_pair(false)?
+        for _ in 0..16 { let _ = c.open_stream(uni)? }
+        for _ in 0..3 { assert (try c.open_stream(uni)) is .Err(.Blocked) }
+        transfer(mut c, mut s, false)?
+        assert s.take_events().len() == 16
+        s.close(1337, "foobar")?
+        let local = s.take_events()
+        assert local.len() == 1 && local[0].kind == .Closed
+        assert local[0].code == 1337 && local[0].data.to_str()? == "foobar"
+        assert !s.peer_closed()
+        assert (try s.open_stream(false)) is .Err(.Closed)
+        assert (try s.open_stream(true)) is .Err(.Closed)
+        transfer(mut s, mut c, true)?
+        let remote = c.take_events()
+        assert remote.len() == 1 && remote[0].kind == .Closed
+        assert remote[0].code == 1337 && remote[0].data.to_str()? == "foobar"
+        assert c.peer_closed() && c.peer_fin()
+        for _ in 0..3 { assert (try c.open_stream(uni)) is .Err(.Closed) }
+        transfer(mut c, mut s, true)?
+        assert s.peer_fin() && s.take_events().is_empty()
+    }
+}
+
+// TestCloseStreamsOnSessionClose. A server sends data over two unclosed
+// streams before shutting down. Pending halves must receive WT_SESSION_GONE.
+test "webtransport-go close cancels live uni and bidi streams once" {
+    let (s, c) = go_pair(true)?
+    let bidi = s.open_stream(false)?
+    let uni = s.open_stream(true)?
+    s.send(bidi, b"foobar", false)?
+    s.send(uni, b"foobar", false)?
+    transfer(mut s, mut c, false)?
+    let received = c.take_events()
+    assert received.len() == 4 && received[2].id == bidi && received[3].id == uni
+    assert received[2].data.to_str()? == "foobar" && received[3].data.to_str()? == "foobar"
+    s.close(42, "error message")?
+    let frames = s.take_output()
+    assert frames.len() == 4 && frames[0].id == 0 && frames[0].fin
+    assert frames[1].kind == .ResetAt && frames[1].id == bidi
+    assert frames[2].kind == .Stop && frames[2].id == bidi
+    assert frames[3].kind == .ResetAt && frames[3].id == uni
+    for i in 1..4 { assert frames[i].code == 0x170d7b68 }
+    feed(mut c, frames[0], true)?
+    c.receive_reset(bidi, frames[1].code, 9)?
+    c.receive_stop(bidi, frames[2].code)?
+    c.receive_reset(uni, frames[3].code, 9)?
+    let events = c.take_events()
+    assert events.len() == 1 && events[0].kind == .Closed && events[0].code == 42
+    assert events[0].data.to_str()? == "error message"
+    assert (try c.send(bidi, b"x", false)) is .Err(.Closed)
+    assert (try s.send(uni, b"x", false)) is .Err(.Closed)
+    assert (try s.send(bidi, b"x", false)) is .Err(.Closed)
+}
+
+// TestDatagrams. Use 100 distinct 800-byte records, deliberately dropping
+// every sixth and reversing order. Check the exact loss set and all bytes.
+test "webtransport-go numbered datagrams stay distinct across loss and reordering" {
+    for server_opens in [true, false] {
+        let (a, b) = go_pair(server_opens)?
+        for i in 0..100 {
+            let payload: Vec<u8> = []
+            payload.push_u64_be(i)
+            payload.push_bytes(Vec.zeroed_u8(792).view_of())
+            a.datagram(payload.view_of())?
+        }
+        let packets = a.take_output()
+        assert packets.len() == 100
+        for i in 0..100 {
+            let n = 99 - i
+            assert packets[n].kind == .Datagram
+            if n % 6 != 0 { feed(mut b, packets[n], false)? }
+        }
+        let delivered = b.take_events()
+        assert delivered.len() == 83
+        let seen: [bool; 100] = [false; 100]
+        for event in delivered {
+            assert event.kind == .Datagram && event.data.len() == 800
+            let n = std.bytes.load_u64_be(event.data.view_of(), 0)
+            assert n < 100 && !seen[n]
+            seen[n] = true
+            for j in 8..800 { assert event.data[j] == 0 }
+        }
+        for i in 0..100 { assert seen[i] == (i % 6 != 0) }
+    }
+}
+
+// TestMultipleClients. Interleave five independent pairs with the same
+// stream ID. Unequal payloads and reverse delivery expose crossed replies.
+test "webtransport-go five clients exchanging payloads in a different reply order" {
+    let clients: Vec<Session> = []
+    let servers: Vec<Session> = []
+    for i in 0..5 {
+        let (c, s) = go_pair(false)?
+        let id = c.open_stream(false)?
+        assert id == 4
+        c.send(id, Vec.filled<u8>(5120, i.to_u8()).view_of(), true)?
+        clients.push(move c)
+        servers.push(move s)
+    }
+    for i in 0..5 {
+        transfer(mut clients[i], mut servers[i], false)?
+        let events = servers[i].take_events()
+        assert events.len() == 2 && events[1].id == 4 && events[1].fin
+        servers[i].send(4, events[1].data.view_of(), true)?
+    }
+    for n in 0..5 {
+        let i = 4 - n
+        assert clients[i].take_events().is_empty()
+        transfer(mut servers[i], mut clients[i], false)?
+        let events = clients[i].take_events()
+        assert events.len() == 1 && events[0].id == 4 && events[0].fin
+        assert events[0].data == Vec.filled<u8>(5120, i.to_u8())
+    }
+}
+
+// TestApplicationProtocolNegotiationErrors. Select an application protocol
+// in a hand-encoded HTTP/3 response. The server may only select the offer.
+test "webtransport-go WT Protocol must be a quoted offered value" {
+    for value in ["\"foo\"", "\"baz\"", "123"] {
+        let config = config_for(true, false)
+        config.protocol = "foo"
+        let c = Session.new(config)?
+        let _ = c.take_output()
+        c.receive(3, b"\x00\x04\x09\x08\x01\x33\x01\xac\x7c\xf0\x00\x01", false)?
+        let request = c.take_output()
+        assert request.len() == 1 && request[0].id == 0
+        let wire: Vec<u8> = [1, (17 + value.len()).to_u8(), 0, 0, 0xd9, 0x27, 4]
+        wire.push_str("wt-protocol")
+        wire.push_byte(value.len().to_u8())
+        wire.push_str(value)
+        let received = try c.receive(0, wire.view_of(), false)
+        if value == "\"foo\"" {
+            assert received.is_ok() && c.is_connected()
+            let result = c.take_events()
+            assert result.len() == 1 && result[0].kind == .Connected
+        } else {
+            assert received is .Err(.ApplicationProtocol)
+            assert c.is_closed() && c.take_events().is_empty()
+            let signals = c.take_output()
+            assert signals.len() == 2
+            for w in signals { assert w.id == 0 && w.code == 0x0817b3dd }
+        }
+    }
+}
+
+// TestCheckOrigin. Explicitly configure the allowed Origin. The native
+// policy allows an omitted Origin unless require_origin was requested.
+test "webtransport-go origin policy checks exact configured origins and omission" {
+    for i in 0..5 {
+        let client = config_for(true, false)
+        let server = config_for(true, true)
+        server.profile = .Previous
+        if i == 0 || i == 3 { client.origin = "" }
+        if i == 2 || i == 4 { client.origin = "https://other.example" }
+        if i == 3 { server.require_origin = true }
+        if i == 4 { server.origin = "https://other.example" }
+        let c = Session.new(client)?
+        let s = Session.new(server)?
+        transfer(mut c, mut s, true)?
+        transfer(mut s, mut c, true)?
+        transfer(mut c, mut s, true)?
+        transfer(mut s, mut c, true)?
+        let local = c.take_events()
+        let remote = s.take_events()
+        assert local.len() == 1 && remote.len() == 1
+        assert local[0].code == remote[0].code && local[0].kind == remote[0].kind
+        if i == 2 || i == 3 {
+            assert local[0].kind == .Rejected && local[0].code == 403
+            assert c.is_closed() && s.is_closed()
+        } else {
+            assert local[0].kind == .Connected && local[0].code == 200
+            assert c.is_connected() && s.is_connected()
+        }
+    }
+}
