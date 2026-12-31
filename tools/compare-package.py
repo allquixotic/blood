@@ -16,7 +16,7 @@ def package_files(*dirs):
             if path.name == "wire_codec.blood":
                 # Each tree has its own one-line note naming the pinned source.
                 line, _, source = source.partition(b"\n")
-                if not line.startswith(b"// ") or not line.endswith(b"c3b7430d145ebedb7248e0b92a86780d14c8c211."):
+                if not line.startswith(b"// ") or not line.endswith(b"e81cbcb1b714fe58b5f7105029795fb684385674."):
                     raise SystemExit(f"unexpected codec provenance in {path}")
             files[path.name] = source
     if "package.blood" not in files:

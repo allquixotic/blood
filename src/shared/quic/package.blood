@@ -84,8 +84,13 @@ Package {
                 sha256: "8abe41202f62287f19b816838cccf3aa258d0e39f399bf1a2a77abac702524b3"
             }
         ]
-        common: Link { lib_dirs: ["vendor/lib"], libs: ["ulcallbacks", "anomaly_awslc_ssl", "anomaly_awslc_crypto"] }
-        linux: Link { libs: ["dl"], ld_flags: ["-pthread"] }
-        windows: Link { libs: ["ws2_32", "advapi32", "bcrypt", "user32"] }
+        links: [
+            Link {
+                libs: ["ulcallbacks", "anomaly_awslc_ssl", "anomaly_awslc_crypto"]
+                lib_dirs: ["vendor/lib"]
+            }
+            Link { target: "linux", libs: ["dl"], ld_flags: ["-pthread"] }
+            Link { target: "windows", libs: ["ws2_32", "advapi32", "bcrypt", "user32"] }
+        ]
     }
 }

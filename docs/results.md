@@ -1,6 +1,10 @@
 # Release interoperability on macOS arm64
 
-This is a local loopback report for Blood v0.0.28 and its AWS-LC provider. All certificates and payloads were generated for this suite. No system trust root was changed. The peer versions below were the latest stable releases when checked on 2026-12-31. Build scripts pin them so a later release cannot silently move the test baseline.
+This is a local loopback report for Blood v0.0.29 and its AWS-LC provider. All certificates and payloads were generated for this suite. No system trust root was changed. The peer versions below were the latest stable releases when checked on 2026-12-31. Build scripts pin them so a later release cannot silently move the test baseline.
+
+## Toolchain
+
+The [0.0.29 release](https://github.com/anomalyco/blood/releases/tag/v0.0.29) changed the compiler store formats and tightened FFI permissions. The standalone workspace has only local Blood packages. The pinned HTTP and QUIC codec selections were byte-identical except for the source revision. The driver already declares `.Random` and uses the same pinned AWS-LC archive as the release. It has no transitive dependency on `crypto.awslc`. The poller has one owner, and C string arguments stay within their calling scope. The SDK's `ffi-links` rewrite migrated the native manifest to ordered, target-specific links. A second preview proposed no changes. Both package builds passed all 77 tests. The upstream package lint pass reported two advisory findings for pairs of boolean parameters in the imported QPACK encoder. No imported encoding logic changed.
 
 ## What changed
 
@@ -33,4 +37,4 @@ The [MsQuic loss reproducer](../reproducers/msquic/README.md) and [Proxygen samp
 - The [session profiles](session.md) explain when a dedicated server configuration is necessary. The standard server never infers support from DATAGRAM alone. Proxygen's optional H3 exception requires additional evidence and does not override an explicit disable.
 - One WebTransport session per authenticated connection, fixed addresses and a bounded stream table are intentional limits. H2 carries datagram capsules over ordered TCP. H3 supports actual unreliable delivery. No claim is made about session pooling, migration, public Internet performance, large-scale hosting, other operating systems or production readiness.
 
-The [Blood package branch](https://github.com/allquixotic/blood/tree/feature/webtransport/pkg/webtransport) has the same session implementation and protocol tests. It is based on the [v0.0.28 release](https://github.com/anomalyco/blood/releases/tag/v0.0.28). The independent driver and cross-language peers live on the companion branch so they can be exercised without adding foreign test runtimes to Blood.
+The [Blood package branch](https://github.com/allquixotic/blood/tree/feature/webtransport/pkg/webtransport) has the same session implementation and protocol tests. It is based on the [v0.0.29 release](https://github.com/anomalyco/blood/releases/tag/v0.0.29). The independent driver and cross-language peers live on the companion branch so they can be exercised without adding foreign test runtimes to Blood.

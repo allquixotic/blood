@@ -11,12 +11,14 @@ git clone --single-branch --branch feature/webtransport-interop https://github.c
 cd blood-webtransport
 ```
 
-Use the Blood v0.0.28 SDK, Python 3.12 or newer, Git, uv, Go 1.26 or newer, OpenSSL CLI, rustup and Xcode command-line tools. The setup script checks the SDK digest, pins the compiler sources, installs the callback compiler under build and verifies the current FTLC release. All native tests bind loopback and generate a temporary local trust root under build.
+Use the Blood v0.0.29 SDK, Python 3.12 or newer, Git, uv, Go 1.26 or newer, OpenSSL CLI, rustup and Xcode command-line tools. The setup script checks the SDK digest, pins the compiler sources, installs the callback compiler under build and verifies the current FTLC release. All native tests bind loopback and generate a temporary local trust root under build.
 
 ```sh
 tools/setup.sh
 tools/verify.sh
 ```
+
+For an existing checkout, stop active builds before rerunning `tools/setup.sh`. It upgrades the clean, detached source checkout, verifies the SDK archive and replaces the entire SDK including the standard store. The old SDK remains in `build/tmp/sdk.*.previous`. A checkout with local changes or an active branch is left intact. The runner checks the workspace pin before compiling and uses separate databases and object caches for each Blood version.
 
 The full matrix also needs the prerequisites in the [browser](docs/browser.md), [Google QUICHE](docs/quiche.md), [MsQuic](docs/msquic.md) and [Proxygen](docs/proxygen.md) guides. The Proxygen test binaries use Apple Clang in an isolated build. Use `PROXYGEN_HQ=hq-source tools/verify.sh` to build HQ locally instead of using the release commit’s CI artifact. The longer `tools/verify.sh --strict` additionally runs the two default MsQuic opening-loss cases and unchanged Proxygen sample diagnostics. These have [known failures](docs/results.md) and give a nonzero exit on this setup.
 

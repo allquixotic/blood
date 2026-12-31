@@ -8,7 +8,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 SDK = ROOT / "upstream-blood"
 DEST = ROOT / "src/shared/webtransport/wire_codec.blood"
-REV = "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+REV = "e81cbcb1b714fe58b5f7105029795fb684385674"
 
 def read(name):
     return subprocess.check_output(["git", "-C", SDK, "show", f"{REV}:{name}"]).decode()

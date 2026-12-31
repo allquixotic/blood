@@ -19,6 +19,10 @@ if not re.fullmatch("[a-z][a-z0-9_]*", worker):
 sdk = root / "build/tools/blood"
 if not sdk.is_file():
     sys.exit("run tools/setup.sh")
+version = re.search(r'toolchain:\s*"([^"]+)"', (root/"workspace.blood").read_text()).group(1)
+actual = subprocess.check_output([sdk, "--version"], env={**os.environ, "BLOOD_TOOLCHAIN":"local"}, text=True)
+if not actual.startswith(f"blood {version} "):
+    sys.exit(f"expected Blood {version}, run tools/setup.sh")
 group = os.environ.get("UL_WORK_SET", "")
 if group and not re.fullmatch(r"[a-z][a-z0-9_-]{0,39}", group):
     sys.exit("invalid workspace group")
@@ -31,9 +35,9 @@ fcntl.flock(lock, fcntl.LOCK_EX)
 if not (stage/".git").is_dir():
     subprocess.run(["git","init","-q",stage],check=True)
 os.environ.update(CC=str(root/"tools/ftlc"), CXX=str(root/"tools/ftlc"),
-                  BLOOD_DB=str(base/"db"), BLOOD_PKG_CACHE=str(base/"packages"),
+                  BLOOD_DB=str(base/f"db-{version}"), BLOOD_PKG_CACHE=str(base/"packages"),
                   BLOOD_PKG_OFFICIAL_REPO=str(root/"upstream-blood"),
-                  BLOOD_OBJ_CACHE=str(base/"objects"), TMPDIR=str(base/"tmp"),
+                  BLOOD_OBJ_CACHE=str(base/f"objects-{version}"), TMPDIR=str(base/"tmp"),
                   XDG_CACHE_HOME=str(base/"cache"), UL_OUT=str(base/"out"),
                   BLOOD_TOOLCHAIN="local")
 paths = {
