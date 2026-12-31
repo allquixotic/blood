@@ -1,10 +1,11 @@
 namespace browserpeer
 
-priv fn echo(fd: std.os.Fd, addr: std.sys.SocketAddr, mut c: ulquic.Connection, authority: str, origin: str)
+priv fn echo(fd: std.os.Fd, addr: std.sys.SocketAddr, mut c: ulquic.Connection, authority: str, origin: str, seconds: u64)
     needs { ulquic.Aws, ulquic.TlsAbi, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Poll }
     fails { ulquic.Error, std.sys.IoError, webtransport.Error } {
-    let end = ulnet.millis() + 15000
-    ulnet.handshake_udp(mut c, fd, addr, end)?
+    let start = ulnet.millis()
+    ulnet.handshake_udp(mut c, fd, addr, start + 15000)?
+    let end = start + seconds * 1000 + 4000
     let limits = c.limits()
     std.sys.Stdio.write_out("TLS ready reset=${limits.reset_at} datagram=${limits.datagram}\n")?
     let b = if origin == "node-quiche" {
@@ -70,7 +71,12 @@ priv fn echo(fd: std.os.Fd, addr: std.sys.SocketAddr, mut c: ulquic.Connection, 
 pub fn main() fails { ulquic.Error, std.sys.IoError, webtransport.Error } {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, ulquic.Aws, ulquic.TlsAbi } {
         let a = std.os.args()
-        if a.len() != 4 { fail ulquic.Error.Invalid }
+        if a.len() != 4 && a.len() != 5 { fail ulquic.Error.Invalid }
+        let seconds: u64 = 11
+        if a.len() == 5 {
+            seconds = std.num.parse_u64(a[4]) catch { _ => fail ulquic.Error.Invalid }
+            if seconds < 11 || seconds > 64 { fail ulquic.Error.Invalid }
+        }
         let port = std.num.parse_u64(a[0]) catch { _ => fail ulquic.Error.Invalid }
         if port == 0 || port > 65535 { fail ulquic.Error.Invalid }
         let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(port.to_u16()))?
@@ -111,7 +117,7 @@ pub fn main() fails { ulquic.Error, std.sys.IoError, webtransport.Error } {
             defer c.destroy()
             let authority = if a[3] == "node-quiche" || a[3] == "node-required" { "localhost" } else { "127.0.0.1:$port" }
             let origin = if a[3] == "node-required" { "https://example.invalid" } else { a[3].clone() }
-            echo(fd, info.addr, mut c, authority, origin)?
+            echo(fd, info.addr, mut c, authority, origin, seconds)?
             break
         }
     }

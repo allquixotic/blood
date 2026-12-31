@@ -46,14 +46,17 @@ def run(engine, mode, browser, streams):
     der = ssl.PEM_cert_to_DER_cert((PKI / 'leaf.crt').read_text())
     sha = list(hashlib.sha256(der).digest())
     html = (HERE / 'client.html').read_text().replace("CERT_HASH", json.dumps(sha))
-    html = html.replace("STREAM_COUNT", str(streams))
+    # Give sustained transfers up to 100 ms per stream, capped by the
+    # 640-stream limit. The page also enforces an independent stall timer.
+    seconds = max(11, (streams + 9) // 10) if mode != "reject" else 11
+    html = html.replace("STREAM_COUNT", str(streams)).replace("TOTAL_MS", str(seconds * 1000))
     with ThreadingHTTPServer(("127.0.0.1", 0), Loopback) as http:
         page = browser.new_page()
         http.page, http.result, http.timeout = html.encode(), None, .3
         port = http.server_port
         origin = f"http://127.0.0.1:{port}"
         allowed = "https://example.invalid" if mode == 'reject' else origin
-        server = subprocess.Popen([BASE / 'server', str(port), PKI, mode, allowed],
+        server = subprocess.Popen([BASE / 'server', str(port), PKI, mode, allowed, str(seconds)],
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         worker = None
         try:
@@ -62,7 +65,7 @@ def run(engine, mode, browser, streams):
             worker = threading.Thread(target=http.serve_forever, daemon=True)
             worker.start()
             page.goto(origin, wait_until="commit", timeout=20000)
-            end = time.monotonic() + 17
+            end = time.monotonic() + seconds + 6
             while not http.result and time.monotonic() < end:
                 time.sleep(.03)
             try:
@@ -75,6 +78,7 @@ def run(engine, mode, browser, streams):
                 return bool(server.returncode == 0 and http.result and http.result.get("step") == "ready" and "error" in http.result
                             and "rejected status=403" in log and "connected draft=" not in log)
             return bool(server.returncode == 0 and http.result and http.result.get("ok")
+                        and http.result.get("completed") == streams
                         and f"echo finished={streams+1} bytes={streams*16384+8192} datagrams=3" in log
                         and "close code=42" in log and (not mode.startswith("retry") or "retry" in log.splitlines())
                         and (mode != "loss" or log.count("dropped initial") == 1)

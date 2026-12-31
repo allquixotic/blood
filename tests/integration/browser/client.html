@@ -1,8 +1,10 @@
 <!doctype html><meta charset=utf-8><title>Loopback WebTransport</title>
 <script>
 let step = "construct";
+let completed = 0;
+let progress = performance.now();
 const check = (condition, label) => { if (!condition) throw Error(label); };
-const result = fields => fetch("/report", {method:"POST", body:JSON.stringify({step, ...fields})});
+const result = fields => fetch("/report", {method:"POST", body:JSON.stringify({step, completed, ...fields})});
 const payload = (n, seed) => Uint8Array.from({length:n}, (_, i) => (i * 31 + seed) & 255);
 async function verify(stream, data) {
   const r = stream.getReader();
@@ -32,6 +34,8 @@ async function run() {
     const b = await t.createBidirectionalStream();
     const data = payload(16384, n);
     await Promise.all([write(b.writable, data), verify(b.readable, data)]);
+    completed++;
+    progress = performance.now();
   }
   for (let n = 0; n < STREAM_COUNT; n += 4) {
     await Promise.all(Array.from({length:Math.min(4, STREAM_COUNT - n)}, (_, i) => echo(n + i)));
@@ -56,6 +60,20 @@ async function run() {
   await t.closed;
   return {ok:true, readyMs:Math.round(ready-start), bidiMs:Math.round(echoed-ready)};
 }
-Promise.race([run(), new Promise((_, fail) => setTimeout(() => fail(Error("timeout")), 11000))])
+// Only a complete, byte-verified stream with FIN renews the stall timer.
+// The absolute deadline still bounds a session making very slow progress.
+const deadline = progress + TOTAL_MS;
+let timer;
+const timeout = new Promise((_, fail) => {
+  function watch() {
+    const now = performance.now();
+    if (now >= deadline) return fail(Error("session deadline"));
+    const left = progress + 11000 - now;
+    if (left <= 0) return fail(Error("no verified stream progress for 11s"));
+    timer = setTimeout(watch, Math.min(deadline - now, left));
+  }
+  watch();
+});
+Promise.race([run(), timeout]).finally(() => clearTimeout(timer))
   .then(result, e => result({error:String(e)}));
 </script>
