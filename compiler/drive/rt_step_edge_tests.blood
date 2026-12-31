@@ -870,7 +870,9 @@ priv fn ios_reach_probe_inner() -> u64 {
     let d = if std.rt.trim_heap() { 1u64 } else { 0u64 }
     let e = malloc_trim_resolve()
     let f = rt_dlsym_optional(0, "free")
-    a + b + c + d + e + f
+    let g = guard_ensure()
+    let h = lockdep_ensure_graph()
+    a + b + c + d + e + f + g + h
 }
 
 pub fn std.ios_reach_probe.run() -> u64 {
@@ -1085,6 +1087,29 @@ test "iOS target reach: prunes guard env, lockdep, and trim dlsym while keeping 
             assert !res_r.units.contains("std.rt.rt_dlsym_optional")
             assert !res_r.c_syms.contains("dlsym")
         }
+
+        let guard_ens_i = find_real_unit(prog, labels, "std.rt.guard_ensure") ?? fail NotFound {}
+        let guard_ens_ios = collect_target_reach(prog, labels, guard_ens_i, ios)?
+        let guard_ens_mac = collect_target_reach(prog, labels, guard_ens_i, mac)?
+        assert !guard_ens_ios.units.contains("std.rt.guard_vault_open_into")
+        assert !guard_ens_ios.units.contains("std.rt.guard_fallback_env")
+        assert !guard_ens_ios.units.contains("std.rt.rt_once_commit_u32")
+        assert guard_ens_mac.units.contains("std.rt.guard_vault_open_into")
+        assert guard_ens_mac.units.contains("std.rt.guard_fallback_env")
+        assert guard_ens_mac.units.contains("std.rt.rt_once_commit_u32")
+
+        let ld_graph_i = find_real_unit(prog, labels, "std.rt.lockdep_ensure_graph")
+            ?? fail NotFound {}
+        let ld_graph_ios = collect_target_reach(prog, labels, ld_graph_i, ios)?
+        let ld_graph_mac = collect_target_reach(prog, labels, ld_graph_i, mac)?
+        assert !ld_graph_ios.units.contains("std.rt.lockdep_probe_env")
+        assert !ld_graph_ios.units.contains("std.rt.lockdep_ensure_atfork_impl")
+        assert !ld_graph_ios.units.contains("std.rt.lockdep_init_graph_mem")
+        assert !ld_graph_ios.units.contains("std.rt.rt_once_commit_u32")
+        assert ld_graph_mac.units.contains("std.rt.lockdep_probe_env")
+        assert ld_graph_mac.units.contains("std.rt.lockdep_ensure_atfork_impl")
+        assert ld_graph_mac.units.contains("std.rt.lockdep_init_graph_mem")
+        assert ld_graph_mac.units.contains("std.rt.rt_once_commit_u32")
 
         let dl_i = find_real_unit(prog, labels, "std.rt.rt_dlsym_optional") ?? fail NotFound {}
         let dl_sim = collect_target_reach(prog, labels, dl_i, sim)?

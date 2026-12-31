@@ -475,6 +475,7 @@ priv fn lockdep_handle_map_failure(state_at: u64, mode: LockdepMode) {
 @overflow(trap)
 priv fn lockdep_ensure_graph() -> u64 {
     if std.os.target() is .Wasm { return 0u64 }
+    if is_apple_app() { return 0u64 }
     let state_at: u64 = root_at(ROOT_LOCKDEP_STATE);
     loop (spins: u64 = 0u64) {
         let st: u32 = std.rt.atomic_load_at<u32>(state_at, std.sync.Ordering.Acquire);
