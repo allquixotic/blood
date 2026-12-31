@@ -76,9 +76,7 @@ pub fn Entry.get(entry: Entry, name: str) -> Option<view str> from { entry } {
 }
 
 priv fn skip_line(bytes: [u8], start: u64) -> u64 {
-    let i: u64 = start
-    while i < bytes.len() && bytes[i] != '\n' && bytes[i] != '\r' { i += 1 }
-    i
+    std.bytes.find_byte2(bytes, start, bytes.len(), '\n', '\r')
 }
 
 priv fn skip_ws(bytes: [u8], start: u64) -> u64 {
