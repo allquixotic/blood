@@ -19,7 +19,7 @@ func bytes(_ input: [UInt8]) -> UnsafeMutablePointer<QUIC_BUFFER> {
 }
 let args = CommandLine.arguments
 guard args.count == 6, ["retry", "default"].contains(args[5]), ["server", "client"].contains(args[1]),
-      let port = UInt16(args[2]), port != 0, ["on","off"].contains(args[4]) else {
+      let port = UInt16(args[2]), port != 0 || args[1] == "server", ["on","off"].contains(args[4]) else {
     die("expected server|client <port> <test-pki> on|off retry|default")
 }
 let server = args[1] == "server"
@@ -201,7 +201,9 @@ if server {
     var listener: HQUIC?
     checked(api.ListenerOpen(registration, accept, nil, &listener), "listener")
     checked(api.ListenerStart(listener, alpn, 1, &addr), "listen")
-    print("ready")
+    var length = UInt32(MemoryLayout<QUIC_ADDR>.size)
+    checked(api.GetParam(listener, UInt32(QUIC_PARAM_LISTENER_LOCAL_ADDRESS), &length, &addr), "bound address")
+    print("ready \(UInt16(bigEndian: addr.Ipv4.sin_port))")
     fflush(stdout)
 } else {
     var connection: HQUIC?

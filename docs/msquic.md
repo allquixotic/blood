@@ -17,6 +17,7 @@ export UL_WORK_SET=msquic
 tools/blood ulquic test ulquic --release
 tools/msquic/interop.sh
 tools/msquic/interop.sh --strict
+tools/msquic/interop.sh --reproduce
 ```
 
 The final command adds an ordinary client startup case with a known failure,
@@ -70,30 +71,29 @@ source connection IDs on server Initial headers.
 | Client and server | DATAGRAM receive enabled and disabled | Four direct exchanges |
 | Server | Default handshake | Drop first client or first server datagram |
 | Client, normal | Default handshake | Drop first server datagram |
-| Client, normal | Force Retry with `QUIC_PARAM_GLOBAL_RETRY_MEMORY_PERCENT=0` | No loss, drop first client datagram, drop first server datagram |
-| Client, `.RepeatPrefix` | Default handshake | Direct exchange and first client datagram lost |
-| Client, normal, `--strict` only | Default handshake | First client datagram lost |
+| Client | Force Retry with `QUIC_PARAM_GLOBAL_RETRY_MEMORY_PERCENT=0` | No loss, drop first or second client datagram, drop first server datagram |
+| Server with Blood Retry | Default client | No loss, drop first client or first server datagram |
+| Client, `--strict` only | Default handshake | Drop either first or second client datagram |
 
-On Apple silicon the standard suite passed 12/12. The strict run passed
-12/13 and exited 1. With an ordinary Blood client and a default MsQuic
-listener, the additional case timed out. The observed 1,475-byte ClientHello occupied two padded
-Initial datagrams. Losing the first let the later CRYPTO fragment arrive
-alone. The listener sent an Initial with the original destination ID as
-its source, then used a different source ID once the missing fragment
-arrived. The [MsQuic listener](https://github.com/microsoft/msquic/blob/v2.6.5/src/core/listener.c#L842)
+On Apple silicon the standard suite passed 14/14. The strict run passed
+14/16 and exited 1. Both failures involved a split ClientHello at a
+default MsQuic listener. When either fragment arrived alone the listener
+sent an Initial with the original destination ID as its source, then
+used a different source ID once the missing fragment arrived. The
+[listener](https://github.com/microsoft/msquic/blob/v2.6.5/src/core/listener.c#L842)
 generates a new source ID during connection registration.
 [RFC 9000 §7.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-7.2)
-requires the client to discard subsequent Initial packets with a different
-source ID. The regression test pins this rule even when the first accepted
-Initial carries only an ACK.
+requires a client to discard subsequent Initial packets with a different
+source ID. The regression test pins that rule even when the first
+accepted Initial carries only an ACK.
 
-The server-side [Retry setting](https://github.com/microsoft/msquic/blob/v2.6.5/docs/Settings.md#L129)
-applies only to the disposable peer process. The three cases saw one, one
-and two Retry packets respectively.
-A caller controlling only the client can opt into `.RepeatPrefix` to queue
-a second copy of the first CRYPTO fragment ahead of the rest. It receives
-a fresh packet number and costs one additional 1,200-byte Initial whenever
-the ClientHello spans multiple packets, including on a healthy link. Normal
-startup remains the default. Neither strategy relaxes connection ID checks.
-In the lost-first-datagram case with `.RepeatPrefix`, the relay saw zero
-Retry packets and a consistent server Initial source ID.
+An [independent quic-go reproducer](../reproducers/msquic/README.md)
+observed the same two failures with no Blood component. The MsQuic
+[Retry setting](https://github.com/microsoft/msquic/blob/v2.6.5/docs/Settings.md#L129)
+applies only to the disposable test process. All four cases passed with
+it enabled. Blood's [optional server Retry](retry.md) passed all three
+cases in the opposite direction. Initial retransmission follows loss
+recovery. We removed the experimental client option that always copied
+the first fragment. It costs a padded Initial on healthy paths and
+does not cover loss of the other fragment. We found no corresponding
+shipped option in the tested client libraries.

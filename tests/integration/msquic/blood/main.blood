@@ -77,27 +77,43 @@ pub fn main() fails { ulquic.Error, std.sys.IoError } {
         let args = std.os.args()
         if args.len() != 5 || (args[0] != "server" && args[0] != "client") ||
            (args[3] != "on" && args[3] != "off") ||
-           (args[4] != "normal" && args[4] != "repeat") { fail ulquic.Error.Invalid }
+           (args[4] != "normal" && args[4] != "retry") { fail ulquic.Error.Invalid }
         let server = args[0] == "server"
-        if server && args[4] == "repeat" { fail ulquic.Error.Invalid }
+        let retry = args[4] == "retry"
+        if !server && retry { fail ulquic.Error.Invalid }
         let port = std.num.parse_u64(args[1]) catch { _ => fail ulquic.Error.Invalid }
-        if port == 0 || port > 65535 { fail ulquic.Error.Invalid }
+        if (!server && port == 0) || port > 65535 { fail ulquic.Error.Invalid }
         let addr = std.sys.SocketAddr.localhost(port.to_u16())
         let base = args[2].clone()
         let id = ulquic.Identity { server, name: "localhost", chain: "$base/leaf.crt", key_file: "$base/leaf.key", trust: "$base/ca.crt" }
         let fd = std.sys.bind_udp(if server { addr } else { std.sys.SocketAddr.localhost(0) })?
         defer std.sys.Net.close_quiet(move fd)
         if server {
-            std.sys.Stdio.write_out("ready\n")?
-            if !ulnet.readable(fd, 10000)? { fail ulquic.Error.Timeout }
-            let buf = std.bytes.Bytes.new()
-            let info = std.sys.Net.recv_from(fd, mut buf, 65535)?
-            let c = ulquic.Connection.accept(id, buf.view_of(), ulnet.millis())?
-            defer c.destroy()
-            exchange(fd, info.addr, mut c, true, args[3] == "on")?
+            let bound = std.sys.Net.local_port(fd)?
+            let key = ulquic.RetryKey.new()?
+            defer key.destroy()
+            let deadline = ulnet.millis() + 10000
+            std.sys.Stdio.write_out("ready $bound\n")?
+            loop {
+                let start = ulnet.millis()
+                if start >= deadline || !ulnet.readable(fd, deadline - start)? { fail ulquic.Error.Timeout }
+                let buf = std.bytes.Bytes.new()
+                let info = std.sys.Net.recv_from(fd, mut buf, 65535)?
+                let now = ulnet.millis()
+                if retry {
+                    if key.challenge(buf.view_of(), info.addr, now)? is .Some(reply) {
+                        if std.sys.Net.send_to(fd, info.addr, reply)? != reply.len() { fail ulquic.Error.Invalid }
+                        continue
+                    }
+                }
+                let c = if retry { ulquic.Connection.accept_retry(id, buf.view_of(), info.addr, now, key)? }
+                        else { ulquic.Connection.accept(id, buf.view_of(), now)? }
+                defer c.destroy()
+                exchange(fd, info.addr, mut c, true, args[3] == "on")?
+                break
+            }
         } else {
-            let startup: ulquic.Startup = if args[4] == "repeat" { .RepeatPrefix } else { .Normal }
-            let c = ulquic.Connection.connect(id, ulnet.millis(), startup)?
+            let c = ulquic.Connection.connect(id, ulnet.millis())?
             defer c.destroy()
             exchange(fd, addr, mut c, false, args[3] == "on")?
         }

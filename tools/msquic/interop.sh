@@ -39,10 +39,20 @@ else
         -change '@@HOMEBREW_PREFIX@@/opt/openssl@4/lib/libcrypto.4.dylib' "$ossl/lib/libcrypto.4.dylib" "$lib"
     codesign --force --sign - "$lib"
 fi
+peer=tests/integration/msquic/peer.swift
+if [[ ${1:-} == --reproduce ]]; then peer=reproducers/msquic/server.swift; fi
 nice -n 8 swiftc -swift-version 5 -module-cache-path "$base/clang-$group" \
-    -import-objc-header "$prefix/include/msquic.h" tests/integration/msquic/peer.swift \
+    -import-objc-header "$prefix/include/msquic.h" "$peer" \
     -L "$prefix/lib" -Xlinker -rpath -Xlinker "$prefix/lib" -lmsquic -o "$work/mspeer"
 tools/test-pki.sh "$work/pki"
+if [[ ${1:-} == --reproduce ]]; then
+    export GOWORK=off CGO_ENABLED=0 GOTOOLCHAIN=local GOMAXPROCS=2
+    export GOCACHE="$base/gocache" GOMODCACHE="$base/gomod" GOPATH="$base/gopath" GOTMPDIR="$work"
+    (cd reproducers/msquic && go mod download && go mod verify &&
+        nice -n 10 go build -mod=readonly -trimpath -o "$work/client" .)
+    python3 -B reproducers/msquic/check.py "$work"
+    exit
+fi
 tools/blood mspeer check
 tools/blood mspeer lint
 tools/blood mspeer build mspeer.main --dev -o "$work/blood"
