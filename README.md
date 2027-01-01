@@ -11,7 +11,7 @@ git clone --single-branch --branch feature/webtransport-interop https://github.c
 cd blood-webtransport
 ```
 
-Use the Blood v0.0.29 SDK, Python 3.12 or newer, Git, uv, Go 1.26 or newer, OpenSSL CLI, rustup and Xcode command-line tools. The setup script checks the SDK digest, pins the compiler sources, installs the callback compiler under build and verifies the current FTLC release. All native tests bind loopback and generate a temporary local trust root under build.
+Use the Blood v0.0.30 SDK, Python 3.12 or newer, Git, uv, Go 1.26 or newer, OpenSSL CLI, rustup and Xcode command-line tools. Blood on macOS arm64 requires Apple Clang 17 or newer, or upstream Clang 18 or newer. The setup script checks the SDK digest, pins the compiler sources, installs the callback compiler under build and verifies the current FTLC release. All native tests bind loopback and generate a temporary local trust root under build.
 
 ```sh
 tools/setup.sh

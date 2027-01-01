@@ -2,8 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 test "$(uname -sm)" = "Darwin arm64" || { echo 'Mac-first development currently requires macOS arm64' >&2; exit 1; }
-version=0.0.29
-rev=e81cbcb1b714fe58b5f7105029795fb684385674
+version=0.0.30
+rev=c28f09053cb2fdabfd3bd6ee6aa8222ad3614309
 repo=https://github.com/anomalyco/blood.git
 export BLOOD_TOOLCHAIN=local
 if [[ ! -d upstream-blood ]]; then
@@ -24,7 +24,7 @@ if [[ ! -f build/downloads/$archive ]]; then
     curl -fLSs --retry 3 "https://github.com/anomalyco/blood/releases/download/v$version/$archive" -o "build/downloads/$archive.part"
     mv "build/downloads/$archive.part" "build/downloads/$archive"
 fi
-echo "f9d08c66232ecf20ac9b57653e9556fd1f21e956e72cae2ba7cf829e303e7e86  build/downloads/$archive" | shasum -a 256 -c -
+echo "302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed  build/downloads/$archive" | shasum -a 256 -c -
 if [[ ! -x build/tools/blood || ! -x build/tools/blood-dev || ! -s build/tools/std-store/sysroot.k2 ]] ||
    [[ $(build/tools/blood --version) != "blood $version "* ]]; then
     # Replace the entire SDK together, including its versioned standard store.
