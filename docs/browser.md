@@ -38,3 +38,15 @@ The standard four-stream case retains its eleven-second page deadline. For exten
 In the initial 0.0.28 direct run each engine completed 640 bidirectional streams in groups of four. This transfers 10 MiB of verified bidirectional payload each way before the uni and datagram checks. The measured bidirectional phase took 5,916 ms in Chrome, 6,446 ms in Firefox and 3,055 ms in WebKit. These single development-build observations include script scheduling and verification on a shared machine. Use these observations to detect stalls. Browser rankings and deployment throughput require controlled measurements.
 
 During the 0.0.29 upgrade a busy Mac exceeded the original fixed eleven-second cutoff on Firefox. Progress traces showed that data was still arriving. With the updated fixture, alternating the two SDKs on Firefox completed 640 streams each time. The bidirectional phase took 8,843 and 11,446 ms on 0.0.28 and 6,555 and 8,705 ms on 0.0.29. A separate 0.0.29 pass completed on Chrome, Firefox and WebKit in 7,934, 9,949 and 2,892 ms respectively. The variable load precludes attributing timing differences to the compiler.
+
+## Firefox datagram timeout
+
+On 2027-01-01 the standard development and optimized matrices each passed all 15 cases on Blood 0.0.30. A separate stress comparison alternated three batches of ten Firefox 162.0.1 sessions per SDK against development builds with the same fixture, certificate and payloads.
+
+```sh
+tools/browser/interop.sh --engine firefox --mode retry-loss --repeat 10
+```
+
+Blood 0.0.29 passed 29 of 30 sessions and 0.0.30 passed 30 of 30. The failed 0.0.29 session completed the streams and reached the datagram step before the 11-second deadline. The integrated game fixture also observed this symptom on 0.0.30. WebTransport datagrams can be lost. This comparison cannot locate the loss or establish a change in its frequency. The test requires all three echoes, with no application retransmission or automatic rerun on failure.
+
+The page reports completed writer calls as `written` and verified payloads as `echoed`. A resolved write alone does not confirm delivery. After 2.5 seconds without a session event, the listener prints its stream and datagram counts, queue blocks, expirations and QUIC losses. The runner still requires three successful writes, three byte-verified echoes and three datagrams at the listener.

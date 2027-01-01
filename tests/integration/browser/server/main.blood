@@ -19,6 +19,8 @@ priv fn echo(fd: std.os.Fd, addr: std.sys.SocketAddr, mut c: ulquic.Connection, 
     let dgrams: u64 = 0
     let finished: u64 = 0
     let closed = false
+    let progress = start
+    let reported = false
     loop {
         b.incoming(mut c) catch {
             ulquic.Error.Closed if closed => break,
@@ -27,6 +29,8 @@ priv fn echo(fd: std.os.Fd, addr: std.sys.SocketAddr, mut c: ulquic.Connection, 
         let now = ulnet.millis()
         if now >= end { fail ulquic.Error.Timeout }
         for event in b.session.take_events() {
+            progress = now
+            reported = false
             match event.kind {
                 .Connected => {
                     let .Some(n) = b.session.negotiated() else { fail webtransport.Error.Protocol }
@@ -62,6 +66,12 @@ priv fn echo(fd: std.os.Fd, addr: std.sys.SocketAddr, mut c: ulquic.Connection, 
         }
         b.outgoing(mut c, now)?
         ulnet.send_udp(mut c, fd, addr, now)?
+        // The page can time out before the child exits. Preserve the
+        // server's last verified counts even if the runner stops it.
+        if !reported && !closed && now >= progress + 2500 {
+            std.sys.Stdio.write_out("idle finished=$finished bytes=$received datagrams=$dgrams blocked=${b.blocked_datagrams()} expired=${b.expired_datagrams()} quic-expired=${c.expired_datagrams()} losses=${c.losses()}\n")?
+            reported = true
+        }
         if closed { break }
         ulnet.recv_udp(mut c, fd, addr, 4)?
     }

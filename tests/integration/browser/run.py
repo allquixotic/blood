@@ -79,6 +79,7 @@ def run(engine, mode, browser, streams):
                             and "rejected status=403" in log and "connected draft=" not in log)
             return bool(server.returncode == 0 and http.result and http.result.get("ok")
                         and http.result.get("completed") == streams
+                        and http.result.get("written") == http.result.get("echoed") == 3
                         and f"echo finished={streams+1} bytes={streams*16384+8192} datagrams=3" in log
                         and "close code=42" in log and (not mode.startswith("retry") or "retry" in log.splitlines())
                         and (mode != "loss" or log.count("dropped initial") == 1)

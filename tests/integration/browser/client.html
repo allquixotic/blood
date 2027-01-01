@@ -2,9 +2,10 @@
 <script>
 let step = "construct";
 let completed = 0;
+let written = 0, echoed = 0;
 let progress = performance.now();
 const check = (condition, label) => { if (!condition) throw Error(label); };
-const result = fields => fetch("/report", {method:"POST", body:JSON.stringify({step, completed, ...fields})});
+const result = fields => fetch("/report", {method:"POST", body:JSON.stringify({step, completed, written, echoed, ...fields})});
 const payload = (n, seed) => Uint8Array.from({length:n}, (_, i) => (i * 31 + seed) & 255);
 async function verify(stream, data) {
   const r = stream.getReader();
@@ -40,7 +41,7 @@ async function run() {
   for (let n = 0; n < STREAM_COUNT; n += 4) {
     await Promise.all(Array.from({length:Math.min(4, STREAM_COUNT - n)}, (_, i) => echo(n + i)));
   }
-  const echoed = performance.now();
+  const bidiEnd = performance.now();
   step = "unidirectional";
   const data = payload(8192, 19);
   const incoming = t.incomingUnidirectionalStreams.getReader();
@@ -52,13 +53,15 @@ async function run() {
   for (const size of [1, 256, 1024]) {
     const ping = payload(size, 81);
     await w.write(ping);
+    ++written;
     const {value} = await r.read();
     check(value.length === size && value.every((b, i) => b === ping[i]), "datagram bytes");
+    ++echoed;
   }
   step = "close";
   t.close({closeCode:42,reason:"done"});
   await t.closed;
-  return {ok:true, readyMs:Math.round(ready-start), bidiMs:Math.round(echoed-ready)};
+  return {ok:true, readyMs:Math.round(ready-start), bidiMs:Math.round(bidiEnd-ready)};
 }
 // Only a complete, byte-verified stream with FIN renews the stall timer.
 // The absolute deadline still bounds a session making very slow progress.
