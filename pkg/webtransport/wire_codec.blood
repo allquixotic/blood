@@ -1,4 +1,4 @@
-// Pure codec selection from pkg/http and pkg/quic at e81cbcb1b714fe58b5f7105029795fb684385674.
+// Pure codec selection from pkg/http and pkg/quic at c28f09053cb2fdabfd3bd6ee6aa8222ad3614309.
 // MIT License
 //
 // Copyright (c) 2026 Anomaly
