@@ -2,8 +2,11 @@
 
 Run this separately from the headless browser tests. After the repository's normal Blood setup, use native Apple silicon Node.js 20 or newer, Python 3, curl, tar and OpenSSL on macOS.
 
+Pass `--release` first to build both Blood endpoints with optimizations. The default is a development build.
+
 ```sh
 tools/quiche/interop.sh
+tools/quiche/interop.sh --release --repeat 2
 tools/quiche/interop.sh --mode reverse --repeat 3
 ```
 

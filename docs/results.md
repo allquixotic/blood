@@ -1,10 +1,20 @@
 # Release interoperability on macOS arm64
 
-This is a local loopback report for Blood v0.0.29 and its AWS-LC provider. All certificates and payloads were generated for this suite. No system trust root was changed. The peer versions below were the latest stable releases when checked on 2026-12-31. Build scripts pin them so a later release cannot silently move the test baseline.
+This is a local loopback report for Blood v0.0.30 and its AWS-LC provider. All certificates and payloads were generated for this suite. No system trust root was changed. The peer versions below were the latest stable releases when checked on 2026-12-31. Build scripts pin them so a later release cannot silently move the test baseline.
 
 ## Toolchain
 
-The [0.0.29 release](https://github.com/anomalyco/blood/releases/tag/v0.0.29) changed the compiler store formats and tightened FFI permissions. The standalone workspace has only local Blood packages. The pinned HTTP and QUIC codec selections were byte-identical except for the source revision. The driver already declares `.Random` and uses the same pinned AWS-LC archive as the release. It has no transitive dependency on `crypto.awslc`. The poller has one owner, and C string arguments stay within their calling scope. The SDK's `ffi-links` rewrite migrated the native manifest to ordered, target-specific links. A second preview proposed no changes. Both package builds passed all 77 tests. The upstream package lint pass reported two advisory findings for pairs of boolean parameters in the imported QPACK encoder. No imported encoding logic changed.
+The [0.0.30 release](https://github.com/anomalyco/blood/releases/tag/v0.0.30) tightens checking of borrowed inline storage and raises the compiler minimum on macOS arm64. The public library signatures are unchanged. On this Mac, Apple Clang 21 meets the new requirement. The migration preview changed only the workspace toolchain pin. The first signature query regenerated the staged lock and produced the same output as the next query.
+
+The standalone workspace uses local Blood packages. Its native driver pins the same AWS-LC 5.19.0-1 archives as the SDK on the supported targets. Regenerating the HTTP and QUIC codecs changed only the source revision. The package and companion match across all 19 Blood source, manifest and test files after accounting for their different provenance comments.
+
+On 2027-01-01 both development and release builds passed all 77 session tests in each tree. The package linter still advises replacing two pairs of boolean parameters in imported QPACK code. Both build modes passed the 15 browser cases and all four standalone Google QUICHE modes. The optimized builds also completed two rounds of QUICHE and a 640-stream transfer on each of Chrome, Firefox and WebKit. Run these after setup to repeat the optimized checks.
+
+```sh
+tools/browser/interop.sh --release
+tools/browser/interop.sh --release --mode direct --streams 640
+tools/quiche/interop.sh --release --repeat 2
+```
 
 ## What changed
 
@@ -28,7 +38,7 @@ The session tests grew from 24 to 77. Of the 53 additions, 31 derive from Go, 12
 
 ## Strict diagnostics
 
-The [MsQuic loss reproducer](../reproducers/msquic/README.md) and [Proxygen sample reproducers](../reproducers/proxygen/README.md) isolate the same symptoms without Blood. There are six failing matrix entries. Two exercise one MsQuic behavior, two cover the same Proxygen H3 failure, one detects the HQ H2 extra envelope and one uses an incompatible default QUIC version. The version selection is a configuration limitation. `tools/verify.sh --strict` retains a nonzero exit for all unexpected or unsupported outcomes.
+The [MsQuic loss reproducer](../reproducers/msquic/README.md) and [Proxygen sample reproducers](../reproducers/proxygen/README.md) isolate the same symptoms without Blood. The 0.0.30 run reproduced the same six failing matrix entries as 0.0.29, with no new failures. Two exercise one MsQuic behavior, two cover the same Proxygen H3 failure, one detects the HQ H2 extra envelope and one uses an incompatible default QUIC version. The version selection is a configuration limitation. `tools/verify.sh --strict` retains a nonzero exit for all unexpected or unsupported outcomes.
 
 ## Compatibility limits
 
@@ -37,4 +47,4 @@ The [MsQuic loss reproducer](../reproducers/msquic/README.md) and [Proxygen samp
 - The [session profiles](session.md) explain when a dedicated server configuration is necessary. The standard server never infers support from DATAGRAM alone. Proxygen's optional H3 exception requires additional evidence and does not override an explicit disable.
 - One WebTransport session per authenticated connection, fixed addresses and a bounded stream table are intentional limits. H2 carries datagram capsules over ordered TCP. H3 supports actual unreliable delivery. No claim is made about session pooling, migration, public Internet performance, large-scale hosting, other operating systems or production readiness.
 
-The [Blood package branch](https://github.com/allquixotic/blood/tree/feature/webtransport/pkg/webtransport) has the same session implementation and protocol tests. It is based on the [v0.0.29 release](https://github.com/anomalyco/blood/releases/tag/v0.0.29). The independent driver and cross-language peers live on the companion branch so they can be exercised without adding foreign test runtimes to Blood.
+The [Blood package branch](https://github.com/allquixotic/blood/tree/feature/webtransport/pkg/webtransport) has the same session implementation and protocol tests. It is based on the [v0.0.30 release](https://github.com/anomalyco/blood/releases/tag/v0.0.30). The independent driver and cross-language peers live on the companion branch so they can be exercised without adding foreign test runtimes to Blood.

@@ -2,8 +2,11 @@
 
 Run on Apple silicon with uv, the local Blood SDK and installed stable Google Chrome.
 
+Pass `--release` first to build the Blood listener with optimizations. The default is a development build.
+
 ```sh
 tools/browser/interop.sh
+tools/browser/interop.sh --release --mode direct --streams 640
 tools/browser/interop.sh --engine chrome --mode retry --repeat 3
 tools/browser/interop.sh --mode direct --streams 640
 ```
